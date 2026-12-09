@@ -313,6 +313,11 @@ def main() -> None:
         default=10,
         help="number of threads to run in parallel.",
     )
+    parser.add_argument(
+        "--validate",
+        action="store_true",
+        help="Experimental: validate the bundle in-memory before writing it to stdout (errors printed to stderr).",
+    )
     parser.add_argument("schema_dir", help="Schema directory path")
     parser.add_argument("graphql_schema_file", help="GraphQL schema file path")
     parser.add_argument("data_dir", help="Data directory path")
@@ -339,6 +344,15 @@ def main() -> None:
         git_commit=args.git_commit,
         git_commit_timestamp=args.git_commit_timestamp,
     )
+    if args.validate:
+        from validator.validator import (  # ruff: ignore[import-outside-top-level]
+            validate_bundle,
+        )
+
+        if errors := list(validate_bundle(bundle, only_errors=True)):
+            json_dump(errors, sys.stderr, indent=2, sort_keys=True)
+            sys.exit(1)
+
     # Build the top-level dict directly instead of dataclasses.asdict(bundle),
     # which deep-copies every nested dict and list in the bundle.
     json_dump(
