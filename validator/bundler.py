@@ -1,10 +1,15 @@
 import argparse
+import hashlib
 import logging
+import multiprocessing as mp
+import os
 import re
 import sys
-from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
 from pathlib import Path
+from typing import Any
+
+import orjson
 
 from validator.bundle import Bundle, Resource
 from validator.postprocess import postprocess_bundle
@@ -14,6 +19,7 @@ from validator.utils import (
     get_checksum,
     get_file_type,
     json_dump,
+    load_yaml,
     parse_anymarkup_file,
 )
 
@@ -26,6 +32,9 @@ logger = logging.getLogger(__name__)
 SCHEMA_RE = re.compile(r"^\$schema: (?P<schema>.+\.ya?ml)$", re.MULTILINE)
 
 CHECKSUM_SCHEMA_FIELD = "$file_sha256sum"
+_DATA_EXTENSIONS = (".yml", ".yaml", ".json")
+# Cap worker count to avoid filesystem metadata lock contention on large trees.
+_MAX_WORKERS = 6
 
 
 @dataclass(frozen=True)
@@ -46,18 +55,112 @@ def build_content(
     return content
 
 
+def _split_top_dirs(root: Path) -> tuple[list[str], list[tuple[str, str]]]:
+    """Split a directory 1 level deep so workers can walk subdirectories in parallel."""
+    root_str = root.as_posix()
+    prefix_len = len(root_str)
+    dirs: list[str] = []
+    files: list[tuple[str, str]] = []
+
+    def _collect(d: str, depth: int) -> None:
+        with os.scandir(d) as it:
+            for entry in it:
+                if entry.name.startswith("."):
+                    continue
+                if entry.is_dir(follow_symlinks=False):
+                    if depth > 0:
+                        _collect(entry.path, depth - 1)
+                    else:
+                        dirs.append(entry.path)
+                else:
+                    files.append((entry.path[prefix_len:], entry.path))
+
+    _collect(root_str, 1)
+    return dirs, files
+
+
+def _scan_dirs(
+    dirs: list[str],
+    prefix_len: int,
+    extensions: tuple[str, ...] | None = None,
+) -> list[tuple[str, str]]:
+    files: list[tuple[str, str]] = []
+    stack = list(dirs)
+    while stack:
+        cur = stack.pop()
+        with os.scandir(cur) as it:
+            for entry in it:
+                name = entry.name
+                if name.startswith("."):
+                    continue
+                if entry.is_dir(follow_symlinks=False):
+                    stack.append(entry.path)
+                elif extensions is None or name.endswith(extensions):
+                    files.append((entry.path[prefix_len:], entry.path))
+    return files
+
+
+def _load_datafile_chunk(
+    args: tuple[list[tuple[str, str]], str | None],
+) -> dict[str, dict[str, Any]]:
+    files, checksum_field_name = args
+    out: dict[str, dict[str, Any]] = {}
+    for rel_path, full_path in files:
+        raw = Path(full_path).read_bytes()
+        content = orjson.loads(raw) if full_path.endswith(".json") else load_yaml(raw)
+        if content is not None:
+            if checksum_field_name:
+                content[checksum_field_name] = hashlib.sha256(raw).hexdigest()
+            out[rel_path] = content
+    return out
+
+
+def _load_resource_chunk(files: list[tuple[str, str]]) -> dict[str, Resource]:
+    out: dict[str, Resource] = {}
+    for rel_path, full_path in files:
+        raw = Path(full_path).read_bytes()
+        text = raw.decode("utf-8")
+        schema: str | None = None
+        if full_path.endswith((".yml", ".yaml")) and (m := SCHEMA_RE.search(text)):
+            schema = m.group("schema")
+        out[rel_path] = Resource({
+            "path": rel_path,
+            "content": text,
+            "$schema": schema,
+            "sha256sum": hashlib.sha256(raw).hexdigest(),
+            "backrefs": [],
+        })
+    return out
+
+
+def _load_data_dirs_chunk(
+    args: tuple[list[str], list[tuple[str, str]], int, str | None],
+) -> dict[str, dict[str, Any]]:
+    dirs, extra_files, prefix_len, checksum_field_name = args
+    files = _scan_dirs(dirs, prefix_len, _DATA_EXTENSIONS)
+    files.extend(
+        (rel, full) for rel, full in extra_files if full.endswith(_DATA_EXTENSIONS)
+    )
+    return _load_datafile_chunk((files, checksum_field_name))
+
+
+def _load_res_dirs_chunk(
+    args: tuple[list[str], list[tuple[str, str]], int],
+) -> dict[str, Resource]:
+    dirs, extra_files, prefix_len = args
+    files = _scan_dirs(dirs, prefix_len)
+    files.extend(extra_files)
+    return _load_resource_chunk(files)
+
+
 def bundle_datafiles(
     data_dir: Path,
-    thread_pool_size: int,
+    thread_pool_size: int,  # ruff: ignore[unused-function-argument]
     checksum_field_name: str | None = None,
 ) -> dict[str, dict]:
-    specs = init_specs(data_dir, checksum_field_name)
-    with ThreadPoolExecutor(max_workers=thread_pool_size) as pool:
-        return {
-            path: build_content(content, checksum_field_name, checksum)
-            for path, content, checksum in pool.map(bundle_datafile_spec, specs)
-            if path is not None and content is not None
-        }
+    root_str = data_dir.as_posix()
+    files = _scan_dirs([root_str], len(root_str), _DATA_EXTENSIONS)
+    return _load_datafile_chunk((files, checksum_field_name))
 
 
 def bundle_datafile_spec(spec: Spec) -> tuple[str | None, dict | None, str | None]:
@@ -72,11 +175,11 @@ def bundle_datafile_spec(spec: Spec) -> tuple[str | None, dict | None, str | Non
 
 def bundle_resources(
     resource_dir: Path,
-    thread_pool_size: int,
+    thread_pool_size: int,  # ruff: ignore[unused-function-argument]
 ) -> dict[str, Resource]:
-    specs = init_specs(resource_dir)
-    with ThreadPoolExecutor(max_workers=thread_pool_size) as pool:
-        return dict(pool.map(bundle_resource_spec, specs))
+    root_str = resource_dir.as_posix()
+    files = _scan_dirs([root_str], len(root_str))
+    return _load_resource_chunk(files)
 
 
 def get_schema_from_resource(
@@ -144,23 +247,58 @@ def build_bundle(
     git_commit: str,
     git_commit_timestamp: str,
 ) -> Bundle:
+    schemas = bundle_datafiles(schema_dir, thread_pool_size)
+    graphql = bundle_graphql(graphql_schema_file)
+    d_dirs, d_top = _split_top_dirs(data_dir)
+    r_dirs, r_top = _split_top_dirs(resource_dir)
+    d_prefix = len(data_dir.as_posix())
+    r_prefix = len(resource_dir.as_posix())
+
+    # Use a fork-based process pool rather than threads: YAML parsing holds the GIL,
+    # so separate processes parallelize both disk I/O and parsing.
+    if (
+        thread_pool_size > 1
+        and "fork" in mp.get_all_start_methods()
+        and len(d_dirs) + len(r_dirs) >= _MAX_WORKERS
+    ):
+        nworkers = min(thread_pool_size, os.cpu_count() or 4, _MAX_WORKERS)
+        d_batch = max(1, len(d_dirs) // (nworkers * 4))
+        r_batch = max(1, len(r_dirs) // (nworkers * 4))
+        data_chunks: list[tuple[list[str], list[tuple[str, str]], int, str | None]] = [
+            (d_dirs[i : i + d_batch], [], d_prefix, CHECKSUM_SCHEMA_FIELD)
+            for i in range(0, len(d_dirs), d_batch)
+        ]
+        if d_top:
+            data_chunks.append(([], d_top, d_prefix, CHECKSUM_SCHEMA_FIELD))
+        res_chunks: list[tuple[list[str], list[tuple[str, str]], int]] = [
+            (r_dirs[i : i + r_batch], [], r_prefix)
+            for i in range(0, len(r_dirs), r_batch)
+        ]
+        if r_top:
+            res_chunks.append(([], r_top, r_prefix))
+
+        with mp.get_context("fork").Pool(nworkers) as pool:
+            data_future = pool.map_async(
+                _load_data_dirs_chunk, data_chunks, chunksize=1
+            )
+            res_future = pool.map_async(_load_res_dirs_chunk, res_chunks, chunksize=1)
+            data: dict[str, dict[str, Any]] = {}
+            for d_part in data_future.get():
+                data.update(d_part)
+            resources: dict[str, Resource] = {}
+            for r_part in res_future.get():
+                resources.update(r_part)
+    else:
+        data = _load_data_dirs_chunk((d_dirs, d_top, d_prefix, CHECKSUM_SCHEMA_FIELD))
+        resources = _load_res_dirs_chunk((r_dirs, r_top, r_prefix))
+
     bundle = Bundle(
         git_commit=git_commit,
         git_commit_timestamp=git_commit_timestamp,
-        schemas=bundle_datafiles(
-            data_dir=schema_dir,
-            thread_pool_size=thread_pool_size,
-        ),
-        graphql=bundle_graphql(graphql_schema_file),
-        data=bundle_datafiles(
-            data_dir=data_dir,
-            thread_pool_size=thread_pool_size,
-            checksum_field_name=CHECKSUM_SCHEMA_FIELD,
-        ),
-        resources=bundle_resources(
-            resource_dir=resource_dir,
-            thread_pool_size=thread_pool_size,
-        ),
+        schemas=schemas,
+        graphql=graphql,
+        data=data,
+        resources=resources,
     )
     postprocess_bundle(bundle, checksum_field_name=CHECKSUM_SCHEMA_FIELD)
     return bundle
