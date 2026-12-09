@@ -21,7 +21,7 @@ from typing import Any
 from validator.bundle import load_bundle
 from validator.bundler import build_bundle
 from validator.utils import json_dump
-from validator.validator import ValidationStatus, validate_bundle
+from validator.validator import validate_bundle
 
 _GIT_COMMIT = "0000000000000000000000000000000000000000"
 _GIT_TIMESTAMP = "1700000000"
@@ -312,11 +312,7 @@ def profile_bundler_and_validator(
     tracemalloc.start()
     pr_validate = cProfile.Profile()
     pr_validate.enable()
-    errors = [
-        r
-        for r in validate_bundle(bundle)
-        if r["result"]["status"] == ValidationStatus.ERROR
-    ]
+    errors = list(validate_bundle(bundle, only_errors=True))
     pr_validate.disable()
     _, peak_validate_bytes = tracemalloc.get_traced_memory()
     tracemalloc.stop()
@@ -397,11 +393,7 @@ def run_benchmark(
             t2 = time.perf_counter()
             with bundle_path.open("rb") as inp:
                 loaded = load_bundle(inp)
-            errors = [
-                r
-                for r in validate_bundle(loaded)
-                if r["result"]["status"] == ValidationStatus.ERROR
-            ]
+            errors = list(validate_bundle(loaded, only_errors=True))
             t3 = time.perf_counter()
             if errors:
                 msg = f"Benchmark bundle failed validation with {len(errors)} errors"
@@ -418,11 +410,7 @@ def run_benchmark(
                 git_commit=_GIT_COMMIT,
                 git_commit_timestamp=_GIT_TIMESTAMP,
             )
-            errors2 = [
-                r
-                for r in validate_bundle(bundle2)
-                if r["result"]["status"] == ValidationStatus.ERROR
-            ]
+            errors2 = list(validate_bundle(bundle2, only_errors=True))
             if errors2:
                 msg = f"In-memory validation failed with {len(errors2)} errors"
                 raise RuntimeError(msg)
