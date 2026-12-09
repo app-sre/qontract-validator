@@ -276,39 +276,68 @@ class _DataWalker:
         self.leaf = LeafView()
         self.path_parts = self.leaf.path_parts
 
-    def _emit_dict_leaf(
+    def _descend_dict_child(
         self,
         data: dict[str, Any],
-        schema: Any,  # ruff: ignore[any-type]
-        one_of_root: Any,  # ruff: ignore[any-type]
         key: str,
-        value: Any,  # ruff: ignore[any-type]
-        c_s: Any,  # ruff: ignore[any-type]
-        c_sp: str | None,
+        value: dict[str, Any],
+        schema: Any,  # ruff: ignore[any-type]
+        schema_path: str | None,
+        one_of_root: Any,  # ruff: ignore[any-type]
+        raw_cs: Any,  # ruff: ignore[any-type]
         n_gt: GraphqlType | None,
         n_gf: GraphqlField | None,
         list_index: int,
-        gp_dict: dict[str, Any] | None,
-        gp_schema: Any,  # ruff: ignore[any-type]
-        gp_one_of_root: Any,  # ruff: ignore[any-type]
-        parent_key: str,
     ) -> None:
-        leaf = self.leaf
-        leaf.key = key
-        leaf.value = value
-        leaf.schema = c_s
-        leaf.schema_path = c_sp
-        leaf.gql_type = n_gt
-        leaf.gql_field = n_gf
-        leaf.list_index = list_index
-        leaf.parent_dict = data
-        leaf.parent_schema = schema
-        leaf.parent_one_of_root = one_of_root
-        leaf.gp_dict = gp_dict
-        leaf.gp_schema = gp_schema
-        leaf.gp_one_of_root = gp_one_of_root
-        leaf.parent_key = parent_key
-        self.on_leaf(leaf)
+        # Short-circuit 1-key {"$ref": str} crossrefs without recursing into walk_dict.
+        if (
+            len(value) == 1
+            and "$ref" in value
+            and type(ref_val := value["$ref"]) is str
+        ):
+            c_sp, c_s, _ = self.schema_cache.resolve(schema_path, raw_cs, value, None)
+            leaf = self.leaf
+            leaf.key = "$ref"
+            leaf.value = ref_val
+            leaf.schema = c_s
+            leaf.schema_path = c_sp
+            leaf.gql_type = n_gt
+            leaf.gql_field = n_gf
+            leaf.list_index = -1
+            leaf.parent_dict = value
+            leaf.parent_schema = c_s
+            leaf.parent_one_of_root = None
+            leaf.gp_dict = data if list_index >= 0 else None
+            leaf.gp_schema = schema if list_index >= 0 else None
+            leaf.gp_one_of_root = one_of_root if list_index >= 0 else None
+            leaf.parent_key = key
+            self.path_parts.append(key)
+            self.on_leaf(leaf)
+            self.path_parts.pop()
+            return
+
+        gft = self.graphql_types.get(n_gf["type"]) if n_gf is not None else None
+        c_sp, c_s, c_oor = self.schema_cache.resolve(schema_path, raw_cs, value, gft)
+        if gft is not None and gft.is_interface:
+            resolved_gt = _resolve_interface_type(self.graphql_types, gft, value)
+            if resolved_gt is not None:
+                n_gt = resolved_gt
+                n_gf = None
+        self.path_parts.append(key)
+        self.walk_dict(
+            value,
+            c_s,
+            c_sp,
+            c_oor,
+            n_gt,
+            n_gf,
+            -1,
+            data if list_index >= 0 else None,
+            schema if list_index >= 0 else None,
+            one_of_root if list_index >= 0 else None,
+            key,
+        )
+        self.path_parts.pop()
 
     def walk_dict(
         self,
@@ -340,6 +369,8 @@ class _DataWalker:
                 else None
             )
         )
+        leaf = self.leaf
+        on_leaf = self.on_leaf
 
         for key, value in data.items():
             if key == "$schema":
@@ -350,32 +381,18 @@ class _DataWalker:
             )
             vtype = type(value)
             if vtype is dict:
-                gft = self.graphql_types.get(n_gf["type"]) if n_gf is not None else None
-                c_sp, c_s, c_oor = self.schema_cache.resolve(
-                    schema_path, raw_cs, value, gft
-                )
-                if gft is not None and gft.is_interface:
-                    resolved_gt = _resolve_interface_type(
-                        self.graphql_types, gft, value
-                    )
-                    if resolved_gt is not None:
-                        n_gt = resolved_gt
-                        n_gf = None
-                self.path_parts.append(key)
-                self.walk_dict(
+                self._descend_dict_child(
+                    data,
+                    key,
                     value,
-                    c_s,
-                    c_sp,
-                    c_oor,
+                    schema,
+                    schema_path,
+                    one_of_root,
+                    raw_cs,
                     n_gt,
                     n_gf,
-                    -1,
-                    data if list_index >= 0 else None,
-                    schema if list_index >= 0 else None,
-                    one_of_root if list_index >= 0 else None,
-                    key,
+                    list_index,
                 )
-                self.path_parts.pop()
             elif vtype is list:
                 gft = self.graphql_types.get(n_gf["type"]) if n_gf is not None else None
                 c_sp, c_s, _ = self.schema_cache.resolve(
@@ -396,22 +413,52 @@ class _DataWalker:
                 else:
                     c_sp = schema_path
                     c_s = raw_cs
-                self._emit_dict_leaf(
-                    data,
-                    schema,
-                    one_of_root,
-                    key,
-                    value,
-                    c_s,
-                    c_sp,
-                    n_gt,
-                    n_gf,
-                    list_index,
-                    gp_dict,
-                    gp_schema,
-                    gp_one_of_root,
-                    parent_key,
-                )
+                leaf.key = key
+                leaf.value = value
+                leaf.schema = c_s
+                leaf.schema_path = c_sp
+                leaf.gql_type = n_gt
+                leaf.gql_field = n_gf
+                leaf.list_index = list_index
+                leaf.parent_dict = data
+                leaf.parent_schema = schema
+                leaf.parent_one_of_root = one_of_root
+                leaf.gp_dict = gp_dict
+                leaf.gp_schema = gp_schema
+                leaf.gp_one_of_root = gp_one_of_root
+                leaf.parent_key = parent_key
+                on_leaf(leaf)
+
+    def _emit_list_scalar(
+        self,
+        index: int,
+        value: Any,  # ruff: ignore[any-type]
+        raw_item_schema: Any,  # ruff: ignore[any-type]
+        schema_path: str | None,
+        gql_type: GraphqlType | None,
+        gql_field: GraphqlField | None,
+    ) -> None:
+        c_sp, c_s, _ = (
+            self.schema_cache.resolve(schema_path, raw_item_schema, value, None)
+            if raw_item_schema is not None
+            else (schema_path, None, None)
+        )
+        leaf = self.leaf
+        leaf.key = None
+        leaf.value = value
+        leaf.schema = c_s
+        leaf.schema_path = c_sp
+        leaf.gql_type = gql_type
+        leaf.gql_field = gql_field
+        leaf.list_index = index
+        leaf.parent_dict = None
+        leaf.parent_schema = None
+        leaf.parent_one_of_root = None
+        leaf.gp_dict = None
+        leaf.gp_schema = None
+        leaf.gp_one_of_root = None
+        leaf.parent_key = ""
+        self.on_leaf(leaf)
 
     def walk_list(
         self,
@@ -426,10 +473,39 @@ class _DataWalker:
             self.graphql_types.get(gql_field["type"]) if gql_field is not None else None
         )
         gft_is_iface = gft is not None and gft.is_interface
+        leaf = self.leaf
+        on_leaf = self.on_leaf
 
         for index, value in enumerate(items_data):
             vtype = type(value)
             if vtype is dict:
+                # Short-circuit 1-key {"$ref": str} array items without formatting "[index]".
+                if (
+                    len(value) == 1
+                    and "$ref" in value
+                    and type(ref_val := value["$ref"]) is str
+                ):
+                    c_sp, c_s, _ = self.schema_cache.resolve(
+                        schema_path, raw_item_schema, value, None
+                    )
+                    leaf.key = "$ref"
+                    leaf.value = ref_val
+                    leaf.schema = c_s
+                    leaf.schema_path = c_sp
+                    leaf.gql_type = gql_type
+                    leaf.gql_field = gql_field
+                    leaf.list_index = index
+                    leaf.parent_dict = value
+                    leaf.parent_schema = c_s
+                    leaf.parent_one_of_root = None
+                    leaf.gp_dict = None
+                    leaf.gp_schema = None
+                    leaf.gp_one_of_root = None
+                    leaf.parent_key = ""
+                    self.path_parts.append("")
+                    on_leaf(leaf)
+                    self.path_parts.pop()
+                    continue
                 c_sp, c_s, c_oor = self.schema_cache.resolve(
                     schema_path, raw_item_schema, value, gft
                 )
@@ -453,27 +529,9 @@ class _DataWalker:
                 self.walk_list(value, c_s, c_sp, gql_type, gql_field)
                 self.path_parts.pop()
             else:
-                c_sp, c_s, _ = (
-                    self.schema_cache.resolve(schema_path, raw_item_schema, value, None)
-                    if raw_item_schema is not None
-                    else (schema_path, None, None)
+                self._emit_list_scalar(
+                    index, value, raw_item_schema, schema_path, gql_type, gql_field
                 )
-                leaf = self.leaf
-                leaf.key = None
-                leaf.value = value
-                leaf.schema = c_s
-                leaf.schema_path = c_sp
-                leaf.gql_type = gql_type
-                leaf.gql_field = gql_field
-                leaf.list_index = index
-                leaf.parent_dict = None
-                leaf.parent_schema = None
-                leaf.parent_one_of_root = None
-                leaf.gp_dict = None
-                leaf.gp_schema = None
-                leaf.gp_one_of_root = None
-                leaf.parent_key = ""
-                self.on_leaf(leaf)
 
 
 def walk_data(
