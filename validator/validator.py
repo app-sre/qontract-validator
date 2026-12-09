@@ -1,5 +1,7 @@
 import argparse
 import logging
+import multiprocessing as mp
+import os
 import sys
 from collections import defaultdict
 from collections.abc import Iterator, Sized
@@ -411,22 +413,28 @@ def _iter_unique_errors(
         )
 
 
-def validate_datafiles(
+def _validate_datafiles_chunk(
     bundle: Bundle,
+    data_items: list[tuple[str, dict[str, Any]]],
     cache: _ValidatorCache,
     *,
-    only_errors: bool = False,
-) -> Iterator[ValidationResult]:
-    yield from (
+    only_errors: bool,
+) -> tuple[
+    list[ValidationResult],
+    list[ValidationResult],
+    dict[UniqueConstraintKey, list[str]],
+    dict[ContextUniqueConstraintKey, list[int]],
+]:
+    file_results = [
         res
-        for datafile_path, datafile in bundle.data.items()
+        for datafile_path, datafile in data_items
         if (
             res := validate_file(
                 datafile_path, datafile, cache, only_errors=only_errors
             )
         )
         is not None
-    )
+    ]
 
     bundle_data = bundle.data
     resources = bundle.resources
@@ -494,8 +502,28 @@ def validate_datafiles(
                 )
                 context_unique_constraint[ckey].append(leaf.list_index)
 
-    walk_data(bundle_data, bundle.schemas, gql_lookup, _on_leaf)
+    walk_data(data_items, bundle.schemas, gql_lookup, _on_leaf)
 
+    return (
+        file_results,
+        ref_results,
+        dict(unique_constraint),
+        dict(context_unique_constraint),
+    )
+
+
+def validate_datafiles(
+    bundle: Bundle,
+    cache: _ValidatorCache,
+    *,
+    only_errors: bool = False,
+) -> Iterator[ValidationResult]:
+    file_results, ref_results, unique_constraint, context_unique_constraint = (
+        _validate_datafiles_chunk(
+            bundle, list(bundle.data.items()), cache, only_errors=only_errors
+        )
+    )
+    yield from file_results
     yield from ref_results
     yield from _iter_unique_errors(unique_constraint, context_unique_constraint)
 
@@ -636,6 +664,99 @@ def validate_graphql(
             )
 
 
+_PARALLEL_VALIDATE_MIN_FILES = 1000
+_MAX_VALIDATE_WORKERS = 6
+
+# Shared read-only state inherited by forked workers via Copy-on-Write so we only
+# pass worker index pairs over IPC instead of pickling the full bundle.
+_FORK_BUNDLE: Bundle | None = None
+_FORK_DATA_ITEMS: list[tuple[str, dict[str, Any]]] = []
+_FORK_RES_ITEMS: list[tuple[str, Resource]] = []
+_FORK_CACHE: _ValidatorCache | None = None
+_FORK_ONLY_ERRORS: bool = False
+
+
+def _validate_worker_chunk(
+    args: tuple[int, int],
+) -> tuple[
+    list[ValidationResult],
+    list[ValidationResult],
+    dict[UniqueConstraintKey, list[str]],
+    dict[ContextUniqueConstraintKey, list[int]],
+    list[ValidationResult],
+]:
+    worker_idx, nworkers = args
+    bundle = _FORK_BUNDLE
+    cache = _FORK_CACHE
+    assert bundle is not None
+    assert cache is not None
+    d_size = (len(_FORK_DATA_ITEMS) + nworkers - 1) // nworkers
+    r_size = (len(_FORK_RES_ITEMS) + nworkers - 1) // nworkers
+    d_chunk = _FORK_DATA_ITEMS[worker_idx * d_size : (worker_idx + 1) * d_size]
+    r_chunk = _FORK_RES_ITEMS[worker_idx * r_size : (worker_idx + 1) * r_size]
+
+    f_res, ref_res, uniq, ctx_uniq = _validate_datafiles_chunk(
+        bundle, d_chunk, cache, only_errors=_FORK_ONLY_ERRORS
+    )
+    r_res = [
+        rr
+        for rp, res in r_chunk
+        if (rr := validate_resource(rp, res, cache, only_errors=_FORK_ONLY_ERRORS))
+        is not None
+    ]
+    return f_res, ref_res, uniq, ctx_uniq, r_res
+
+
+def _validate_datafiles_and_resources_parallel(
+    bundle: Bundle,
+    cache: _ValidatorCache,
+    *,
+    only_errors: bool,
+) -> Iterator[ValidationResult]:
+    global _FORK_BUNDLE, _FORK_CACHE, _FORK_DATA_ITEMS, _FORK_ONLY_ERRORS, _FORK_RES_ITEMS  # ruff: ignore[global-statement]
+    # Pre-initialize graphql_lookup before fork so workers inherit it via CoW.
+    _ = bundle.graphql_lookup
+    nworkers = min(os.cpu_count() or 4, _MAX_VALIDATE_WORKERS)
+
+    _FORK_BUNDLE = bundle
+    _FORK_DATA_ITEMS = list(bundle.data.items())
+    _FORK_RES_ITEMS = list(bundle.resources.items())
+    _FORK_CACHE = cache
+    _FORK_ONLY_ERRORS = only_errors
+    try:
+        with mp.get_context("fork").Pool(nworkers) as pool:
+            worker_outputs = pool.map(
+                _validate_worker_chunk, [(i, nworkers) for i in range(nworkers)]
+            )
+    finally:
+        _FORK_BUNDLE = None
+        _FORK_DATA_ITEMS = []
+        _FORK_RES_ITEMS = []
+        _FORK_CACHE = None
+
+    all_file_results: list[ValidationResult] = []
+    all_ref_results: list[ValidationResult] = []
+    all_res_results: list[ValidationResult] = []
+    merged_unique: defaultdict[UniqueConstraintKey, list[str]] = defaultdict(list)
+    merged_ctx_unique: defaultdict[ContextUniqueConstraintKey, list[int]] = defaultdict(
+        list
+    )
+
+    for f_res, ref_res, uniq, ctx_uniq, r_res in worker_outputs:
+        all_file_results.extend(f_res)
+        all_ref_results.extend(ref_res)
+        all_res_results.extend(r_res)
+        for uk, fns in uniq.items():
+            merged_unique[uk].extend(fns)
+        for ck, idxs in ctx_uniq.items():
+            merged_ctx_unique[ck].extend(idxs)
+
+    yield from all_file_results
+    yield from all_ref_results
+    yield from _iter_unique_errors(merged_unique, merged_ctx_unique)
+    yield from all_res_results
+
+
 def validate_bundle(
     bundle: Bundle,
     *,
@@ -644,6 +765,17 @@ def validate_bundle(
     # Passing only_errors=True skips allocating OK ValidationResult dicts/strings
     # for tens of thousands of valid files and refs when --only-errors is active.
     cache = _ValidatorCache(bundle)
+    if (
+        len(bundle.data) >= _PARALLEL_VALIDATE_MIN_FILES
+        and "fork" in mp.get_all_start_methods()
+    ):
+        return chain(
+            validate_schemas(bundle, cache, only_errors=only_errors),
+            _validate_datafiles_and_resources_parallel(
+                bundle, cache, only_errors=only_errors
+            ),
+            validate_graphql(bundle, cache, only_errors=only_errors),
+        )
     return chain(
         validate_schemas(bundle, cache, only_errors=only_errors),
         validate_datafiles(bundle, cache, only_errors=only_errors),
