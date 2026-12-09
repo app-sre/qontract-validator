@@ -33,8 +33,7 @@ SCHEMA_RE = re.compile(r"^\$schema: (?P<schema>.+\.ya?ml)$", re.MULTILINE)
 
 CHECKSUM_SCHEMA_FIELD = "$file_sha256sum"
 _DATA_EXTENSIONS = (".yml", ".yaml", ".json")
-# Cap worker count to avoid filesystem metadata lock contention on large trees.
-_MAX_WORKERS = 6
+_PARALLEL_MIN_DIRS = 6
 
 
 @dataclass(frozen=True)
@@ -259,9 +258,9 @@ def build_bundle(
     if (
         thread_pool_size > 1
         and "fork" in mp.get_all_start_methods()
-        and len(d_dirs) + len(r_dirs) >= _MAX_WORKERS
+        and len(d_dirs) + len(r_dirs) >= _PARALLEL_MIN_DIRS
     ):
-        nworkers = min(thread_pool_size, os.cpu_count() or 4, _MAX_WORKERS)
+        nworkers = min(thread_pool_size, os.cpu_count() or 4)
         d_batch = max(1, len(d_dirs) // (nworkers * 4))
         r_batch = max(1, len(r_dirs) // (nworkers * 4))
         data_chunks: list[tuple[list[str], list[tuple[str, str]], int, str | None]] = [
