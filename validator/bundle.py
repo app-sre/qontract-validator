@@ -92,12 +92,36 @@ class GraphqlType:
             False,
         )
 
-    def context_unique_field_names(self) -> set[str]:
-        return {
+    @cached_property
+    def field_map_field(self) -> str | None:
+        if (
+            self.is_interface
+            and self.interface_resolve is not None
+            and self.interface_resolve.get("strategy") == "fieldMap"
+        ):
+            return self.interface_resolve.get("field")
+        return None
+
+    @cached_property
+    def field_map(self) -> dict[str, str] | None:
+        if self.field_map_field is not None and self.interface_resolve is not None:
+            return self.interface_resolve.get("fieldMap")
+        return None
+
+    @cached_property
+    def context_unique_fields(self) -> frozenset[str]:
+        return frozenset(
             field_name
             for field_name, field in self.fields.items()
             if self.is_context_unique_field(field)
-        }
+        )
+
+    @cached_property
+    def context_unique_field_names_str(self) -> str:
+        return ", ".join(sorted(self.context_unique_fields))
+
+    def context_unique_field_names(self) -> set[str]:
+        return set(self.context_unique_fields)
 
 
 class GraphqlLookup:
@@ -110,10 +134,35 @@ class GraphqlLookup:
         self.type_name_by_schema = self._build_type_name_by_schema(
             graphql_types=self.graphql_types,
         )
+        self.type_by_schema: dict[str, GraphqlType] = {
+            schema: gql_type
+            for schema, type_name in self.type_name_by_schema.items()
+            if (gql_type := self.graphql_types.get(type_name)) is not None
+        }
         self.top_level_graphql_type_names = self._build_top_level_graphql_type_names(
             graphql_types=self.graphql_types.values(),
             graphql_type_names_with_schema=self.type_name_by_schema.values(),
         )
+        self.unique_field_owners = self._build_unique_field_owners(self.graphql_types)
+
+    @staticmethod
+    def _build_unique_field_owners(
+        graphql_types: dict[str, GraphqlType],
+    ) -> dict[tuple[str, str], str]:
+        owners: dict[tuple[str, str], str] = {}
+        for type_name, gql_type in graphql_types.items():
+            iface_type = (
+                graphql_types.get(gql_type.interface) if gql_type.interface else None
+            )
+            for field_name, field in gql_type.fields.items():
+                if iface_type is not None:
+                    iface_field = iface_type.fields.get(field_name)
+                    if iface_field is not None and iface_field.get("isUnique"):
+                        owners[type_name, field_name] = iface_type.name
+                        continue
+                if field.get("isUnique"):
+                    owners[type_name, field_name] = type_name
+        return owners
 
     @staticmethod
     def _build_graphql_type(conf: Mapping[str, Any]) -> GraphqlType:

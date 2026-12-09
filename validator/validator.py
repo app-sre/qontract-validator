@@ -13,12 +13,10 @@ from yaml import YAMLError
 
 from validator.bundle import (
     Bundle,
-    GraphqlType,
     Resource,
     load_bundle,
 )
-from validator.jsonpath import JSONPath, JSONPathField, JSONPathIndex, build_jsonpath
-from validator.traverse import Node, traverse_data
+from validator.traverse import LeafView, walk_data
 from validator.utils import json_dump, load_yaml
 
 GRAPHQL_FILE_NAME = "graphql-schemas/schema.yml"
@@ -178,11 +176,6 @@ class ContextUniqueConstraintKey(NamedTuple):
     identifier: str
 
 
-class ContextUniqueConstraintTuple(NamedTuple):
-    key: ContextUniqueConstraintKey
-    value: int
-
-
 def build_ok_validation_result(
     filename: str,
     kind: ValidatedFileKind,
@@ -311,173 +304,17 @@ def find_duplicates[K, V: Sized](data: dict[K, V]) -> Iterator[tuple[K, V]]:
             yield key, value
 
 
-def validate_datafiles(
-    bundle: Bundle,
-    cache: _ValidatorCache,
-    *,
-    only_errors: bool = False,
-) -> Iterator[ValidationResult]:
-    yield from (
-        res
-        for datafile_path, datafile in bundle.data.items()
-        if (
-            res := validate_file(
-                datafile_path, datafile, cache, only_errors=only_errors
-            )
-        )
-        is not None
-    )
-
-    unique_constraint: defaultdict[UniqueConstraintKey, list[str]] = defaultdict(list)
-    context_unique_constraint: defaultdict[ContextUniqueConstraintKey, list[int]] = (
-        defaultdict(list)
-    )
-
-    for node in traverse_data(bundle):
-        filename = node.path
-        if (
-            isinstance(node.data, str)
-            and node.is_resource_ref()
-            and node.data not in bundle.resources
-        ):
-            yield build_error_validation_result(
-                filename=filename,
-                kind=ValidatedFileKind.REF,
-                reason="RESOURCE_FILE_NOT_FOUND",
-                error=f"Resource file {node.data} not found in file {filename}",
-                schema_url=node.schema_path,
-            )
-
-        match node.jsonpaths:
-            case [*_, JSONPathField("$ref")]:
-                ref_res = validate_ref(node, cache, only_errors=only_errors)
-                if ref_res is not None:
-                    yield ref_res
-
-        if unique_constraint_key := build_unique_constraint_key_from_node(node):
-            unique_constraint[unique_constraint_key].append(filename)
-
-        if (
-            context_unique_constraint_tuple
-            := build_context_unique_constraint_tuple_from_node(node)
-        ):
-            context_unique_constraint[context_unique_constraint_tuple.key].append(
-                context_unique_constraint_tuple.value
-            )
-
-    for unique_key, filenames in find_duplicates(unique_constraint):
-        sorted_filenames = sorted(filenames)
-        filename = sorted_filenames[0]
-        yield build_error_validation_result(
-            filename=filename,
-            kind=ValidatedFileKind.UNIQUE,
-            reason="DUPLICATE_UNIQUE_FIELD",
-            error=f"The field '{unique_key.graphql_field}' is repeated: {', '.join(sorted_filenames)}",
-        )
-
-    for context_unique_key, indices in find_duplicates(context_unique_constraint):
-        filename = context_unique_key.filename
-        duplicates = ", ".join(
-            f"{context_unique_key.jsonpath}/{index}" for index in indices
-        )
-        yield build_error_validation_result(
-            filename=filename,
-            kind=ValidatedFileKind.UNIQUE,
-            reason="DUPLICATE_CONTEXT_UNIQUE_FIELD",
-            error=f"Context uniqueness error, file: {filename}, fields: {context_unique_key.field_names}, duplicates: {duplicates}",
-        )
-
-
-def build_unique_constraint_key_from_node(node: Node) -> UniqueConstraintKey | None:
-    if (graphql_type := node.graphql_type) and (graphql_field := node.graphql_field):
-        graphql_field_name = graphql_field["name"]
-        if (
-            graphql_type.interface
-            and (
-                graphql_interface_type := node.bundle.graphql_lookup.get_by_type_name(
-                    graphql_type.interface
-                )
-            )
-            and (
-                graphql_interface_field := graphql_interface_type.get_field(
-                    graphql_field_name
-                )
-            )
-            and graphql_interface_field.get("isUnique")
-        ):
-            return UniqueConstraintKey(
-                graphql_interface_type.name, graphql_field_name, node.data
-            )
-        if graphql_field.get("isUnique"):
-            return UniqueConstraintKey(graphql_type.name, graphql_field_name, node.data)
-    return None
-
-
-def build_context_unique_constraint_key(
+def _validate_ref_fast(
     filename: str,
-    jsonpaths: list[JSONPath],
-    identifier: str,
-    graphql_type: GraphqlType,
-) -> ContextUniqueConstraintKey:
-    context_unique_field_names = graphql_type.context_unique_field_names()
-    field_names = ", ".join(sorted(context_unique_field_names))
-    return ContextUniqueConstraintKey(
-        filename=filename,
-        jsonpath=build_jsonpath(jsonpaths),
-        field_names=field_names,
-        identifier=identifier,
-    )
-
-
-def build_context_unique_constraint_tuple_from_node(
-    node: Node,
-) -> ContextUniqueConstraintTuple | None:
-    match node.jsonpaths:
-        case [*_, JSONPathIndex(index), JSONPathField(field)]:
-            match field:
-                case "$ref":
-                    if (
-                        (data := node.resolve_ref())
-                        and (identifier := data.get("__identifier"))
-                        and (schema_path := data.get("$schema"))
-                        and (
-                            graphql_type := node.bundle.graphql_lookup.get_by_schema(
-                                schema_path
-                            )
-                        )
-                    ):
-                        return ContextUniqueConstraintTuple(
-                            key=build_context_unique_constraint_key(
-                                filename=node.path,
-                                jsonpaths=node.jsonpaths[:-2],
-                                identifier=identifier,
-                                graphql_type=graphql_type,
-                            ),
-                            value=index,
-                        )
-                case "__identifier":
-                    if graphql_type := node.graphql_type:
-                        return ContextUniqueConstraintTuple(
-                            key=build_context_unique_constraint_key(
-                                filename=node.path,
-                                jsonpaths=node.jsonpaths[:-2],
-                                identifier=node.data,
-                                graphql_type=graphql_type,
-                            ),
-                            value=index,
-                        )
-    return None
-
-
-def validate_ref(
-    node: Node,
+    ref: Any,  # ruff: ignore[any-type]
+    schema: Any,  # ruff: ignore[any-type]
+    schema_path: str | None,
+    bundle_data: dict[str, dict[str, Any]],
     cache: _ValidatorCache,
     *,
-    only_errors: bool = False,
+    only_errors: bool,
 ) -> ValidationResult | None:
-    filename = node.path
-    ref = node.data
-    ref_data = node.bundle.data.get(ref)
+    ref_data = bundle_data.get(ref)
     if ref_data is None:
         return build_error_validation_result(
             filename=filename,
@@ -488,8 +325,8 @@ def validate_ref(
 
     if (
         (ref_data_schema := ref_data.get("$schema"))
-        and node.schema
-        and (expected_schema := node.schema.get("$schemaRef"))
+        and schema
+        and (expected_schema := schema.get("$schemaRef"))
     ):
         if isinstance(expected_schema, str):
             if expected_schema != ref_data_schema:
@@ -516,9 +353,151 @@ def validate_ref(
     return build_ok_validation_result(
         filename=filename,
         kind=ValidatedFileKind.REF,
-        schema_url=node.schema_path,
+        schema_url=schema_path,
         ref=ref,
     )
+
+
+def _record_context_unique_ref(
+    datafile_path: str,
+    val: Any,  # ruff: ignore[any-type]
+    jsonpath: str,
+    list_index: int,
+    bundle_data: dict[str, dict[str, Any]],
+    type_by_schema: dict[str, Any],
+    context_unique_constraint: defaultdict[ContextUniqueConstraintKey, list[int]],
+) -> None:
+    if not val or type(val) is not str:
+        return
+    ref_data = bundle_data.get(val)
+    if not ref_data:
+        return
+    identifier = ref_data.get("__identifier")
+    ref_sp = ref_data.get("$schema")
+    if identifier and ref_sp and (ref_gt := type_by_schema.get(ref_sp)):
+        ckey = ContextUniqueConstraintKey(
+            filename=datafile_path,
+            jsonpath=jsonpath,
+            field_names=ref_gt.context_unique_field_names_str,
+            identifier=identifier,
+        )
+        context_unique_constraint[ckey].append(list_index)
+
+
+def _iter_unique_errors(
+    unique_constraint: dict[UniqueConstraintKey, list[str]],
+    context_unique_constraint: dict[ContextUniqueConstraintKey, list[int]],
+) -> Iterator[ValidationResult]:
+    for unique_key, filenames in find_duplicates(unique_constraint):
+        sorted_filenames = sorted(filenames)
+        filename = sorted_filenames[0]
+        yield build_error_validation_result(
+            filename=filename,
+            kind=ValidatedFileKind.UNIQUE,
+            reason="DUPLICATE_UNIQUE_FIELD",
+            error=f"The field '{unique_key.graphql_field}' is repeated: {', '.join(sorted_filenames)}",
+        )
+
+    for context_unique_key, indices in find_duplicates(context_unique_constraint):
+        filename = context_unique_key.filename
+        duplicates = ", ".join(
+            f"{context_unique_key.jsonpath}/{index}" for index in indices
+        )
+        yield build_error_validation_result(
+            filename=filename,
+            kind=ValidatedFileKind.UNIQUE,
+            reason="DUPLICATE_CONTEXT_UNIQUE_FIELD",
+            error=f"Context uniqueness error, file: {filename}, fields: {context_unique_key.field_names}, duplicates: {duplicates}",
+        )
+
+
+def validate_datafiles(
+    bundle: Bundle,
+    cache: _ValidatorCache,
+    *,
+    only_errors: bool = False,
+) -> Iterator[ValidationResult]:
+    yield from (
+        res
+        for datafile_path, datafile in bundle.data.items()
+        if (
+            res := validate_file(
+                datafile_path, datafile, cache, only_errors=only_errors
+            )
+        )
+        is not None
+    )
+
+    bundle_data = bundle.data
+    resources = bundle.resources
+    gql_lookup = bundle.graphql_lookup
+    type_by_schema = gql_lookup.type_by_schema
+    unique_field_owners = gql_lookup.unique_field_owners
+
+    ref_results: list[ValidationResult] = []
+    unique_constraint: defaultdict[UniqueConstraintKey, list[str]] = defaultdict(list)
+    context_unique_constraint: defaultdict[ContextUniqueConstraintKey, list[int]] = (
+        defaultdict(list)
+    )
+
+    def _on_leaf(leaf: LeafView) -> None:
+        val = leaf.value
+        if type(val) is str and leaf.is_resource_ref() and val not in resources:
+            ref_results.append(
+                build_error_validation_result(
+                    filename=leaf.datafile_path,
+                    kind=ValidatedFileKind.REF,
+                    reason="RESOURCE_FILE_NOT_FOUND",
+                    error=f"Resource file {val} not found in file {leaf.datafile_path}",
+                    schema_url=leaf.schema_path,
+                )
+            )
+
+        if leaf.key == "$ref":
+            ref_res = _validate_ref_fast(
+                leaf.datafile_path,
+                val,
+                leaf.schema,
+                leaf.schema_path,
+                bundle_data,
+                cache,
+                only_errors=only_errors,
+            )
+            if ref_res is not None:
+                ref_results.append(ref_res)
+
+        if leaf.gql_type is not None and leaf.gql_field is not None:
+            gfn = leaf.gql_field["name"]
+            owner = unique_field_owners.get((leaf.gql_type.name, gfn))
+            if owner is not None:
+                unique_constraint[UniqueConstraintKey(owner, gfn, val)].append(
+                    leaf.datafile_path
+                )
+
+        if leaf.list_index >= 0 and leaf.key is not None:
+            if leaf.key == "$ref":
+                _record_context_unique_ref(
+                    leaf.datafile_path,
+                    val,
+                    ".".join(leaf.path_parts[:-1]),
+                    leaf.list_index,
+                    bundle_data,
+                    type_by_schema,
+                    context_unique_constraint,
+                )
+            elif leaf.key == "__identifier" and leaf.gql_type is not None:
+                ckey = ContextUniqueConstraintKey(
+                    filename=leaf.datafile_path,
+                    jsonpath=".".join(leaf.path_parts[:-1]),
+                    field_names=leaf.gql_type.context_unique_field_names_str,
+                    identifier=val,
+                )
+                context_unique_constraint[ckey].append(leaf.list_index)
+
+    walk_data(bundle_data, bundle.schemas, gql_lookup, _on_leaf)
+
+    yield from ref_results
+    yield from _iter_unique_errors(unique_constraint, context_unique_constraint)
 
 
 def validate_file(
