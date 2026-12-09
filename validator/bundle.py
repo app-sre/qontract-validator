@@ -1,4 +1,3 @@
-import json
 from dataclasses import (
     dataclass,
 )
@@ -10,6 +9,8 @@ from typing import (
     NotRequired,
     TypedDict,
 )
+
+import orjson
 
 if TYPE_CHECKING:
     from collections.abc import Iterable, Mapping
@@ -206,7 +207,7 @@ class Bundle:
 
 
 def load_bundle(bundle_source: IO) -> Bundle:
-    bundle_data = json.load(bundle_source)
+    bundle_data = orjson.loads(bundle_source.read())
     return Bundle(
         data=bundle_data["data"],
         graphql=bundle_data["graphql"],
