@@ -1,4 +1,4 @@
-.PHONY: build push test
+.PHONY: build push test benchmark
 
 IMAGE_NAME := quay.io/app-sre/qontract-validator
 IMAGE_TAG := $(shell git rev-parse --short=7 HEAD)
@@ -22,3 +22,6 @@ _test:
 
 test:
 	@docker build --target test -t $(IMAGE_NAME):test .
+
+benchmark:
+	uv run python -m validator.benchmark

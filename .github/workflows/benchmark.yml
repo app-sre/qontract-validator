@@ -1,0 +1,176 @@
+name: Benchmark
+
+on:
+  pull_request:
+    branches: [master]
+
+permissions:
+  contents: read
+
+jobs:
+  benchmark:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Check out PR head
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          ref: ${{ github.event.pull_request.head.sha }}
+          fetch-depth: 0
+          path: head
+          persist-credentials: false
+
+      - name: Compute merge-base SHA
+        id: merge_base
+        env:
+          BASE_SHA: ${{ github.event.pull_request.base.sha }}
+          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+        run: |
+          git -C head fetch --no-tags origin "$BASE_SHA"
+          MERGE_BASE="$(git -C head merge-base "$BASE_SHA" "$HEAD_SHA")"
+          echo "sha=$MERGE_BASE" >> "$GITHUB_OUTPUT"
+
+      - name: Check out merge-base
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          ref: ${{ steps.merge_base.outputs.sha }}
+          path: base
+          persist-credentials: false
+
+      - name: Set up uv
+        uses: astral-sh/setup-uv@d4b2f3b6ecc6e67c4457f6d3e41ec42d3d0fcb86 # v5
+
+      - name: Sync environments
+        run: |
+          (cd head && uv sync --frozen --no-group dev)
+          if [ -f base/validator/benchmark.py ]; then
+            (cd base && uv sync --frozen --no-group dev)
+          fi
+
+      - name: Run interleaved benchmarks (head vs merge-base)
+        run: |
+          mkdir -p bench-artifact bench-runs
+          if [ -f base/validator/benchmark.py ]; then
+            for i in 1 2 3; do
+              (cd head && uv run python -m validator.benchmark --json --runs 1 > "../bench-runs/head-$i.json")
+              (cd base && uv run python -m validator.benchmark --json --runs 1 > "../bench-runs/base-$i.json")
+            done
+          else
+            (cd head && uv run python -m validator.benchmark --json --runs 3 > ../bench-artifact/head-bench.json)
+          fi
+
+      - name: Aggregate interleaved runs and write job summary
+        env:
+          PR_NUMBER: ${{ github.event.pull_request.number }}
+          BASE_SHA: ${{ steps.merge_base.outputs.sha }}
+          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+        shell: python3 {0}
+        run: |
+          import json
+          import os
+          import statistics
+          from pathlib import Path
+
+          artifact_dir = Path("bench-artifact")
+          runs_dir = Path("bench-runs")
+
+          def merge_runs(prefix: str) -> dict:
+              parts = [
+                  json.loads((runs_dir / f"{prefix}-{i}.json").read_text(encoding="utf-8"))
+                  for i in (1, 2, 3)
+              ]
+              merged = dict(parts[0])
+              for key in ("bundler", "validator", "bundler_validate"):
+                  samples = [s for p in parts for s in p[key]["runs_s"]]
+                  merged[key] = {
+                      "median_s": round(statistics.median(samples), 4),
+                      "min_s": round(min(samples), 4),
+                      "max_s": round(max(samples), 4),
+                      "runs_s": samples,
+                  }
+              return merged
+
+          if (runs_dir / "head-1.json").exists():
+              head = merge_runs("head")
+              base = merge_runs("base")
+              (artifact_dir / "head-bench.json").write_text(
+                  json.dumps(head, indent=2) + "\n", encoding="utf-8"
+              )
+              (artifact_dir / "base-bench.json").write_text(
+                  json.dumps(base, indent=2) + "\n", encoding="utf-8"
+              )
+          else:
+              head = json.loads((artifact_dir / "head-bench.json").read_text(encoding="utf-8"))
+              base = None
+
+          (artifact_dir / "pr-number.txt").write_text(
+              os.environ["PR_NUMBER"].strip(), encoding="utf-8"
+          )
+          (artifact_dir / "base-sha.txt").write_text(
+              os.environ["BASE_SHA"].strip(), encoding="utf-8"
+          )
+
+          head_short = os.environ["HEAD_SHA"].strip()[:7]
+          base_short = os.environ["BASE_SHA"].strip()[:7]
+          lines = [
+              "### Benchmark (synthetic dataset)",
+              "",
+              f"Comparing `{head_short}` against merge-base `{base_short}` "
+              f"({head['num_schemas']} schemas, {head['num_datafiles']} datafiles, "
+              f"{head['num_resources']} resources, {head['bundle_bytes'] / (1024 * 1024):.2f} MB)",
+              "",
+          ]
+          if base is not None:
+              lines.extend([
+                  "| Metric | Base | PR | Delta |",
+                  "| --- | ---: | ---: | ---: |",
+              ])
+              for pkey, label in [
+                  ("bundler_profile", "bundler"),
+                  ("validator_profile", "validator"),
+              ]:
+                  bc = base[pkey]["total_calls"]
+                  hc = head[pkey]["total_calls"]
+                  pct_c = ((hc - bc) / bc * 100.0) if bc else 0.0
+                  lines.append(f"| `{label} calls` | {bc:,} | {hc:,} | {pct_c:+.1f}% |")
+              for pkey, label in [
+                  ("bundler_profile", "bundler"),
+                  ("validator_profile", "validator"),
+              ]:
+                  bm = base[pkey]["peak_bytes"] / (1024 * 1024)
+                  hm = head[pkey]["peak_bytes"] / (1024 * 1024)
+                  pct_m = ((hm - bm) / bm * 100.0) if bm else 0.0
+                  lines.append(f"| `{label} peak mem` | {bm:.2f} MB | {hm:.2f} MB | {pct_m:+.1f}% |")
+              for key, label in [
+                  ("bundler", "bundler (indicative)"),
+                  ("validator", "validator (indicative)"),
+                  ("bundler_validate", "bundle+validate (indicative)"),
+              ]:
+                  b = base[key]["median_s"]
+                  h = head[key]["median_s"]
+                  pct = ((h - b) / b * 100.0) if b else 0.0
+                  lines.append(f"| `{label}` | {b:.3f}s | {h:.3f}s | {pct:+.1f}% |")
+          else:
+              lines.extend([
+                  "| Metric | PR |",
+                  "| --- | ---: |",
+                  f"| `bundler calls` | {head['bundler_profile']['total_calls']:,} |",
+                  f"| `validator calls` | {head['validator_profile']['total_calls']:,} |",
+                  f"| `bundler peak mem` | {head['bundler_profile']['peak_bytes'] / (1024 * 1024):.2f} MB |",
+                  f"| `validator peak mem` | {head['validator_profile']['peak_bytes'] / (1024 * 1024):.2f} MB |",
+                  f"| `bundler (indicative)` | {head['bundler']['median_s']:.3f}s |",
+                  f"| `validator (indicative)` | {head['validator']['median_s']:.3f}s |",
+                  f"| `bundle+validate (indicative)` | {head['bundler_validate']['median_s']:.3f}s |",
+              ])
+          with Path(os.environ["GITHUB_STEP_SUMMARY"]).open("a", encoding="utf-8") as f:
+              f.write("\n".join(lines) + "\n")
+
+      - name: Upload benchmark JSON artifact
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: benchmark-report
+          path: |
+            bench-artifact/head-bench.json
+            bench-artifact/base-bench.json
+            bench-artifact/pr-number.txt
+            bench-artifact/base-sha.txt
+          retention-days: 1
