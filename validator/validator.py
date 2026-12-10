@@ -1,7 +1,6 @@
 import argparse
 import logging
 import multiprocessing as mp
-import os
 import sys
 from collections import defaultdict
 from collections.abc import Iterator, Sized
@@ -19,7 +18,7 @@ from validator.bundle import (
     load_bundle,
 )
 from validator.traverse import LeafView, walk_data
-from validator.utils import json_dump, load_yaml
+from validator.utils import get_available_cpus, json_dump, load_yaml
 
 GRAPHQL_FILE_NAME = "graphql-schemas/schema.yml"
 _DRAFT6_META_SCHEMA_URI = "http://json-schema.org/draft-06/schema#"
@@ -710,13 +709,13 @@ def _validate_worker_chunk(
 def _validate_datafiles_and_resources_parallel(
     bundle: Bundle,
     cache: _ValidatorCache,
+    nworkers: int,
     *,
     only_errors: bool,
 ) -> Iterator[ValidationResult]:
     global _FORK_BUNDLE, _FORK_CACHE, _FORK_DATA_ITEMS, _FORK_ONLY_ERRORS, _FORK_RES_ITEMS  # ruff: ignore[global-statement]
     # Pre-initialize graphql_lookup before fork so workers inherit it via CoW.
     _ = bundle.graphql_lookup
-    nworkers = min(os.cpu_count() or 4, _MAX_VALIDATE_WORKERS)
 
     _FORK_BUNDLE = bundle
     _FORK_DATA_ITEMS = list(bundle.data.items())
@@ -765,14 +764,16 @@ def validate_bundle(
     # Passing only_errors=True skips allocating OK ValidationResult dicts/strings
     # for tens of thousands of valid files and refs when --only-errors is active.
     cache = _ValidatorCache(bundle)
+    nworkers = min(get_available_cpus(), _MAX_VALIDATE_WORKERS)
     if (
-        len(bundle.data) >= _PARALLEL_VALIDATE_MIN_FILES
+        nworkers > 1
+        and len(bundle.data) >= _PARALLEL_VALIDATE_MIN_FILES
         and "fork" in mp.get_all_start_methods()
     ):
         return chain(
             validate_schemas(bundle, cache, only_errors=only_errors),
             _validate_datafiles_and_resources_parallel(
-                bundle, cache, only_errors=only_errors
+                bundle, cache, nworkers, only_errors=only_errors
             ),
             validate_graphql(bundle, cache, only_errors=only_errors),
         )

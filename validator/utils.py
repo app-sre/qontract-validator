@@ -1,16 +1,60 @@
 import hashlib
 import json
+import math
+import os
 from enum import StrEnum
+from pathlib import Path
 from typing import IO, TYPE_CHECKING, Any
 
 import orjson
 import yaml
 
 if TYPE_CHECKING:
-    from pathlib import Path, PurePath
+    from pathlib import PurePath
 
 JSON_COMPACT_SEPARATORS = (",", ":")
 _ORJSON_INDENT = 2
+_CGROUP_V2_CPU_MAX = Path("/sys/fs/cgroup/cpu.max")
+_CGROUP_V1_QUOTA = Path("/sys/fs/cgroup/cpu/cpu.cfs_quota_us")
+_CGROUP_V1_PERIOD = Path("/sys/fs/cgroup/cpu/cpu.cfs_period_us")
+
+
+def _read_cgroup_cpu_limit(
+    v2_path: Path = _CGROUP_V2_CPU_MAX,
+    v1_quota_path: Path = _CGROUP_V1_QUOTA,
+    v1_period_path: Path = _CGROUP_V1_PERIOD,
+) -> int | None:
+    """Return effective CPU count from cgroup v2 or v1 quota, or None if unlimited/unavailable."""
+    try:
+        parts = v2_path.read_text(encoding="utf-8").split()
+        if len(parts) == 2 and parts[0] != "max":  # ruff: ignore[magic-value-comparison]
+            quota, period = int(parts[0]), int(parts[1])
+            if quota > 0 and period > 0:
+                return max(1, math.ceil(quota / period))
+    except OSError, ValueError:
+        pass
+
+    try:
+        quota = int(v1_quota_path.read_text(encoding="utf-8").strip())
+        period = int(v1_period_path.read_text(encoding="utf-8").strip())
+        if quota > 0 and period > 0:
+            return max(1, math.ceil(quota / period))
+    except OSError, ValueError:
+        pass
+
+    return None
+
+
+def get_available_cpus() -> int:
+    """Return usable CPU count, honoring Linux process affinity and cgroup CPU quotas."""
+    if hasattr(os, "sched_getaffinity"):
+        host_cpus = len(os.sched_getaffinity(0))
+    else:
+        host_cpus = os.cpu_count() or 1
+    cgroup_cpus = _read_cgroup_cpu_limit()
+    if cgroup_cpus is not None:
+        return min(host_cpus, cgroup_cpus)
+    return max(1, host_cpus)
 
 
 class FileType(StrEnum):

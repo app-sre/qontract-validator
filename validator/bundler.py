@@ -16,6 +16,7 @@ from validator.postprocess import postprocess_bundle
 from validator.utils import (
     SUPPORTED_EXTENSIONS,
     FileType,
+    get_available_cpus,
     get_checksum,
     get_file_type,
     json_dump,
@@ -255,12 +256,12 @@ def build_bundle(
 
     # Use a fork-based process pool rather than threads: YAML parsing holds the GIL,
     # so separate processes parallelize both disk I/O and parsing.
+    nworkers = min(thread_pool_size, get_available_cpus())
     if (
-        thread_pool_size > 1
+        nworkers > 1
         and "fork" in mp.get_all_start_methods()
         and len(d_dirs) + len(r_dirs) >= _PARALLEL_MIN_DIRS
     ):
-        nworkers = min(thread_pool_size, os.cpu_count() or 4)
         d_batch = max(1, len(d_dirs) // (nworkers * 4))
         r_batch = max(1, len(r_dirs) // (nworkers * 4))
         data_chunks: list[tuple[list[str], list[tuple[str, str]], int, str | None]] = [
