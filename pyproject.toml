@@ -23,7 +23,7 @@ dev = [
     "pytest-cov==7.1.0",
     "pytest==9.2.0",
     "ruff==0.17.6",
-    "types-PyYAML==6.0.12.20261122",
+    "types-PyYAML==6.0.12.20261206",
     "types-jsonschema==3.2.1",
 ]
 
