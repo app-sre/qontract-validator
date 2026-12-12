@@ -9,7 +9,8 @@ license = { text = "Apache 2.0" }
 requires-python = "~= 3.14.0"
 dependencies = [
     "PyYAML==6.0.4",
-    "jsonschema==3.2.0",
+    "jsonschema-rs==0.65.0",
+    "orjson==3.13.0",
 ]
 
 [project.urls]
@@ -24,7 +25,6 @@ dev = [
     "pytest==9.2.0",
     "ruff==0.17.6",
     "types-PyYAML==6.0.12.20261122",
-    "types-jsonschema==3.2.1",
 ]
 
 [project.scripts]

@@ -16,10 +16,9 @@ if TYPE_CHECKING:
     from pathlib import Path
 
 # Deterministic regression ceilings for 200 synthetic datafiles + 30 resources
-# calibrated against master (~240k bundler calls / ~0.8 MB, ~334k validator calls / ~0.23 MB).
-# Tighten these constants as performance improvements land.
-_MAX_BUNDLER_CALLS = 360_000
-_MAX_VALIDATOR_CALLS = 500_000
+# (~126k bundler calls / ~0.75 MB, ~38k validator calls / ~0.17 MB).
+_MAX_BUNDLER_CALLS = 180_000
+_MAX_VALIDATOR_CALLS = 80_000
 _MAX_BUNDLER_PEAK_BYTES = 4 * 1024 * 1024
 _MAX_VALIDATOR_PEAK_BYTES = 2 * 1024 * 1024
 

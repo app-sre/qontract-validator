@@ -1,37 +1,141 @@
 import argparse
 import logging
+import multiprocessing as mp
 import sys
 from collections import defaultdict
-from collections.abc import Callable, Iterator, Sized
+from collections.abc import Iterator, Sized
 from enum import StrEnum
 from itertools import chain
 from pathlib import Path
 from typing import Any, NamedTuple, NotRequired, TypedDict
 
-from jsonschema import (
-    Draft6Validator,
-    RefResolutionError,
-    RefResolver,
-    SchemaError,
-    ValidationError,
-)
+import jsonschema_rs
 from yaml import YAMLError
 
 from validator.bundle import (
     Bundle,
-    GraphqlType,
     Resource,
     load_bundle,
 )
-from validator.jsonpath import JSONPath, JSONPathField, JSONPathIndex, build_jsonpath
-from validator.traverse import Node, traverse_data
-from validator.utils import json_dump, load_yaml
+from validator.traverse import LeafView, walk_data
+from validator.utils import get_available_cpus, json_dump, load_yaml
 
 GRAPHQL_FILE_NAME = "graphql-schemas/schema.yml"
+_DRAFT6_META_SCHEMA_URI = "http://json-schema.org/draft-06/schema#"
+_DRAFT6_META_SCHEMA_URIS = frozenset({
+    "http://json-schema.org/draft-06/schema",
+    "http://json-schema.org/draft-06/schema#",
+})
 
 
 logging.basicConfig(format="%(levelname)s: %(message)s", level=logging.WARNING)
 logger = logging.getLogger(__name__)
+
+
+_DRAFT6_META_VALIDATOR = jsonschema_rs.Draft6Validator(
+    {"$ref": _DRAFT6_META_SCHEMA_URI},
+    validate_formats=False,
+)
+
+
+def _normalize_pattern(pattern: str) -> str:
+    # Python re's `$` matches before a trailing newline as well as end-of-string;
+    # ECMA-262/Rust regex's `$` only matches end-of-string.
+    if pattern.endswith("$") and not pattern.endswith(r"\$"):
+        return pattern[:-1] + r"(?:\n?$)"
+    return pattern
+
+
+def _prepare_rs_dict(schema: dict[str, Any], *, is_root: bool) -> dict[str, Any]:
+    changed = (is_root and "$schema" in schema) or (
+        "description" in schema and not isinstance(schema["description"], (dict, str))
+    )
+    out: dict[str, Any] = {}
+    for k, v in schema.items():
+        if (is_root and k == "$schema") or (
+            k == "description" and not isinstance(v, (dict, str))
+        ):
+            continue
+        if k == "pattern" and isinstance(v, str):
+            nv: Any = _normalize_pattern(v)
+        elif isinstance(v, (dict, list)):
+            nv = _prepare_rs_schema(v, is_root=False)
+        else:
+            nv = v
+        if nv is not v:
+            changed = True
+        out[k] = nv
+    return out if changed else schema
+
+
+def _prepare_rs_schema(schema: Any, *, is_root: bool = True) -> Any:  # ruff: ignore[any-type]
+    """Strip root $schema (relative paths aren't valid URIs) and normalize trailing `$` regexes."""
+    if isinstance(schema, dict):
+        return _prepare_rs_dict(schema, is_root=is_root)
+    if isinstance(schema, list):
+        changed = False
+        out: list[Any] = []
+        for item in schema:
+            ni = (
+                _prepare_rs_schema(item, is_root=False)
+                if isinstance(item, (dict, list))
+                else item
+            )
+            if ni is not item:
+                changed = True
+            out.append(ni)
+        return out if changed else schema
+    return schema
+
+
+def _to_rs_uri(uri: str) -> str:
+    return f"file://{uri}" if uri.startswith("/") else uri
+
+
+class _ValidatorCache:
+    """Caches compiled jsonschema-rs Draft 6 validators backed by an in-memory Registry."""
+
+    def __init__(self, bundle: Bundle) -> None:
+        self.bundle = bundle
+        self._prepared_schemas: dict[str, Any] = {
+            k: _prepare_rs_schema(v, is_root=True) for k, v in bundle.schemas.items()
+        }
+        self._registry = jsonschema_rs.Registry([
+            (_to_rs_uri(k), v) for k, v in self._prepared_schemas.items()
+        ])
+        self._validators: dict[str, jsonschema_rs.Draft6Validator] = {}
+        self._inline_validators: dict[int, jsonschema_rs.Draft6Validator] = {}
+
+    def get_validator(self, schema_url: str) -> jsonschema_rs.Draft6Validator | None:
+        val = self._validators.get(schema_url)
+        if val is not None:
+            return val
+        prepared = self._prepared_schemas.get(schema_url)
+        if prepared is None:
+            return None
+        val = jsonschema_rs.Draft6Validator(
+            prepared,
+            registry=self._registry,
+            base_uri=_to_rs_uri(schema_url),
+            validate_formats=False,
+        )
+        self._validators[schema_url] = val
+        return val
+
+    def validate_inline(
+        self,
+        expected_schema: dict[str, Any],
+        data: Any,  # ruff: ignore[any-type]
+    ) -> None:
+        sid = id(expected_schema)
+        val = self._inline_validators.get(sid)
+        if val is None:
+            val = jsonschema_rs.Draft6Validator(
+                _prepare_rs_schema(expected_schema, is_root=True),
+                validate_formats=False,
+            )
+            self._inline_validators[sid] = val
+        val.validate(data)
 
 
 class ValidatedFileKind(StrEnum):
@@ -71,11 +175,6 @@ class ContextUniqueConstraintKey(NamedTuple):
     jsonpath: str
     field_names: str
     identifier: str
-
-
-class ContextUniqueConstraintTuple(NamedTuple):
-    key: ContextUniqueConstraintKey
-    value: int
 
 
 def build_ok_validation_result(
@@ -124,35 +223,29 @@ def build_error_validation_result(
     )
 
 
-def get_handlers(
-    bundle: Bundle,
-) -> dict[str, Callable]:
-    """
-    Returns a dict of handlers for RefResolver to fetch schemas from the bundle.
-
-    Empty string key "" is used to handle all local file path, like '/schema-1.yml'.
-    As the url scheme of such path is empty, the handler for "" will be called.
-    """
-
-    def get_schema(uri: str) -> dict[str, Any]:
-        return bundle.schemas[uri]
-
-    return {"": get_schema}
+def _check_draft6_schema(schema: dict[str, Any]) -> None:
+    _DRAFT6_META_VALIDATOR.validate(schema)
 
 
 def validate_schemas(
     bundle: Bundle,
-    resolver: RefResolver,
+    cache: _ValidatorCache,
+    *,
+    only_errors: bool = False,
 ) -> Iterator[ValidationResult]:
     for schema_path, schema in bundle.schemas.items():
-        yield validate_schema(schema_path, schema, resolver)
+        res = validate_schema(schema_path, schema, cache, only_errors=only_errors)
+        if res is not None:
+            yield res
 
 
 def validate_schema(
     schema_path: str,
     schema: dict[str, Any],
-    resolver: RefResolver,
-) -> ValidationResult:
+    cache: _ValidatorCache,
+    *,
+    only_errors: bool = False,
+) -> ValidationResult | None:
     logger.info("validating schema: %s", schema_path)
     meta_schema_url = schema.get("$schema")
     if meta_schema_url is None:
@@ -162,9 +255,10 @@ def validate_schema(
             reason="MISSING_SCHEMA_URL",
             error=f"Missing schema URL in file {schema_path}",
         )
-    try:
-        scope, meta_schema = resolver.resolve(meta_schema_url)
-    except RefResolutionError:
+
+    is_draft6_meta = meta_schema_url in _DRAFT6_META_SCHEMA_URIS
+    meta_validator = None if is_draft6_meta else cache.get_validator(meta_schema_url)
+    if not is_draft6_meta and meta_validator is None:
         return build_error_validation_result(
             filename=schema_path,
             kind=ValidatedFileKind.SCHEMA,
@@ -174,8 +268,8 @@ def validate_schema(
         )
 
     try:
-        Draft6Validator.check_schema(schema)
-    except SchemaError as e:
+        _check_draft6_schema(schema)
+    except jsonschema_rs.ValidationError as e:
         return build_error_validation_result(
             filename=schema_path,
             kind=ValidatedFileKind.SCHEMA,
@@ -184,19 +278,20 @@ def validate_schema(
             schema_url=meta_schema_url,
         )
 
-    try:
-        with resolver.in_scope(scope):  # type: ignore[func-returns-value,attr-defined]
-            validator = Draft6Validator(meta_schema, resolver=resolver)
-            validator.validate(schema)
-    except ValidationError as e:
-        return build_error_validation_result(
-            filename=schema_path,
-            kind=ValidatedFileKind.SCHEMA,
-            reason="VALIDATION_ERROR",
-            error=str(e),
-            schema_url=meta_schema_url,
-        )
+    if meta_validator is not None:
+        try:
+            meta_validator.validate(schema)
+        except jsonschema_rs.ValidationError as e:
+            return build_error_validation_result(
+                filename=schema_path,
+                kind=ValidatedFileKind.SCHEMA,
+                reason="VALIDATION_ERROR",
+                error=str(e),
+                schema_url=meta_schema_url,
+            )
 
+    if only_errors:
+        return None
     return build_ok_validation_result(
         filename=schema_path,
         kind=ValidatedFileKind.SCHEMA,
@@ -210,48 +305,90 @@ def find_duplicates[K, V: Sized](data: dict[K, V]) -> Iterator[tuple[K, V]]:
             yield key, value
 
 
-def validate_datafiles(
-    bundle: Bundle,
-    resolver: RefResolver,
-) -> Iterator[ValidationResult]:
-    for datafile_path, datafile in bundle.data.items():
-        yield validate_file(datafile_path, datafile, resolver)
+def _validate_ref_fast(
+    filename: str,
+    ref: Any,  # ruff: ignore[any-type]
+    schema: Any,  # ruff: ignore[any-type]
+    schema_path: str | None,
+    bundle_data: dict[str, dict[str, Any]],
+    cache: _ValidatorCache,
+    *,
+    only_errors: bool,
+) -> ValidationResult | None:
+    ref_data = bundle_data.get(ref)
+    if ref_data is None:
+        return build_error_validation_result(
+            filename=filename,
+            kind=ValidatedFileKind.REF,
+            reason="FILE_NOT_FOUND",
+            error=f"Reference to file {ref} in file {filename} not found",
+        )
 
-    unique_constraint: defaultdict[UniqueConstraintKey, list[str]] = defaultdict(list)
-    context_unique_constraint: defaultdict[ContextUniqueConstraintKey, list[int]] = (
-        defaultdict(list)
+    if (
+        (ref_data_schema := ref_data.get("$schema"))
+        and schema
+        and (expected_schema := schema.get("$schemaRef"))
+    ):
+        if isinstance(expected_schema, str):
+            if expected_schema != ref_data_schema:
+                return build_error_validation_result(
+                    filename=filename,
+                    kind=ValidatedFileKind.REF,
+                    reason="INCORRECT_SCHEMA",
+                    error=f"incorrect schema: got `{ref_data_schema}`, expecting `{expected_schema}`",
+                )
+        else:
+            try:
+                cache.validate_inline(expected_schema, ref_data)
+            except jsonschema_rs.ValidationError as e:
+                return build_error_validation_result(
+                    filename=filename,
+                    kind=ValidatedFileKind.REF,
+                    reason="SCHEMA_REF_VALIDATION_ERROR",
+                    error=str(e),
+                    schema_url=ref_data_schema,
+                )
+
+    if only_errors:
+        return None
+    return build_ok_validation_result(
+        filename=filename,
+        kind=ValidatedFileKind.REF,
+        schema_url=schema_path,
+        ref=ref,
     )
 
-    for node in traverse_data(bundle):
-        filename = node.path
-        if (
-            isinstance(node.data, str)
-            and node.is_resource_ref()
-            and node.data not in bundle.resources
-        ):
-            yield build_error_validation_result(
-                filename=filename,
-                kind=ValidatedFileKind.REF,
-                reason="RESOURCE_FILE_NOT_FOUND",
-                error=f"Resource file {node.data} not found in file {filename}",
-                schema_url=node.schema_path,
-            )
 
-        match node.jsonpaths:
-            case [*_, JSONPathField("$ref")]:
-                yield validate_ref(node)
+def _record_context_unique_ref(
+    datafile_path: str,
+    val: Any,  # ruff: ignore[any-type]
+    jsonpath: str,
+    list_index: int,
+    bundle_data: dict[str, dict[str, Any]],
+    type_by_schema: dict[str, Any],
+    context_unique_constraint: defaultdict[ContextUniqueConstraintKey, list[int]],
+) -> None:
+    if not val or type(val) is not str:
+        return
+    ref_data = bundle_data.get(val)
+    if not ref_data:
+        return
+    identifier = ref_data.get("__identifier")
+    ref_sp = ref_data.get("$schema")
+    if identifier and ref_sp and (ref_gt := type_by_schema.get(ref_sp)):
+        ckey = ContextUniqueConstraintKey(
+            filename=datafile_path,
+            jsonpath=jsonpath,
+            field_names=ref_gt.context_unique_field_names_str,
+            identifier=identifier,
+        )
+        context_unique_constraint[ckey].append(list_index)
 
-        if unique_constraint_key := build_unique_constraint_key_from_node(node):
-            unique_constraint[unique_constraint_key].append(filename)
 
-        if (
-            context_unique_constraint_tuple
-            := build_context_unique_constraint_tuple_from_node(node)
-        ):
-            context_unique_constraint[context_unique_constraint_tuple.key].append(
-                context_unique_constraint_tuple.value
-            )
-
+def _iter_unique_errors(
+    unique_constraint: dict[UniqueConstraintKey, list[str]],
+    context_unique_constraint: dict[ContextUniqueConstraintKey, list[int]],
+) -> Iterator[ValidationResult]:
     for unique_key, filenames in find_duplicates(unique_constraint):
         sorted_filenames = sorted(filenames)
         filename = sorted_filenames[0]
@@ -275,138 +412,128 @@ def validate_datafiles(
         )
 
 
-def build_unique_constraint_key_from_node(node: Node) -> UniqueConstraintKey | None:
-    if (graphql_type := node.graphql_type) and (graphql_field := node.graphql_field):
-        graphql_field_name = graphql_field["name"]
+def _validate_datafiles_chunk(
+    bundle: Bundle,
+    data_items: list[tuple[str, dict[str, Any]]],
+    cache: _ValidatorCache,
+    *,
+    only_errors: bool,
+) -> tuple[
+    list[ValidationResult],
+    list[ValidationResult],
+    dict[UniqueConstraintKey, list[str]],
+    dict[ContextUniqueConstraintKey, list[int]],
+]:
+    file_results = [
+        res
+        for datafile_path, datafile in data_items
         if (
-            graphql_type.interface
-            and (
-                graphql_interface_type := node.bundle.graphql_lookup.get_by_type_name(
-                    graphql_type.interface
-                )
+            res := validate_file(
+                datafile_path, datafile, cache, only_errors=only_errors
             )
-            and (
-                graphql_interface_field := graphql_interface_type.get_field(
-                    graphql_field_name
-                )
-            )
-            and graphql_interface_field.get("isUnique")
-        ):
-            return UniqueConstraintKey(
-                graphql_interface_type.name, graphql_field_name, node.data
-            )
-        if graphql_field.get("isUnique"):
-            return UniqueConstraintKey(graphql_type.name, graphql_field_name, node.data)
-    return None
-
-
-def build_context_unique_constraint_key(
-    filename: str,
-    jsonpaths: list[JSONPath],
-    identifier: str,
-    graphql_type: GraphqlType,
-) -> ContextUniqueConstraintKey:
-    context_unique_field_names = graphql_type.context_unique_field_names()
-    field_names = ", ".join(sorted(context_unique_field_names))
-    return ContextUniqueConstraintKey(
-        filename=filename,
-        jsonpath=build_jsonpath(jsonpaths),
-        field_names=field_names,
-        identifier=identifier,
-    )
-
-
-def build_context_unique_constraint_tuple_from_node(
-    node: Node,
-) -> ContextUniqueConstraintTuple | None:
-    match node.jsonpaths:
-        case [*_, JSONPathIndex(index), JSONPathField(field)]:
-            match field:
-                case "$ref":
-                    if (
-                        (data := node.resolve_ref())
-                        and (identifier := data.get("__identifier"))
-                        and (schema_path := data.get("$schema"))
-                        and (
-                            graphql_type := node.bundle.graphql_lookup.get_by_schema(
-                                schema_path
-                            )
-                        )
-                    ):
-                        return ContextUniqueConstraintTuple(
-                            key=build_context_unique_constraint_key(
-                                filename=node.path,
-                                jsonpaths=node.jsonpaths[:-2],
-                                identifier=identifier,
-                                graphql_type=graphql_type,
-                            ),
-                            value=index,
-                        )
-                case "__identifier":
-                    if graphql_type := node.graphql_type:
-                        return ContextUniqueConstraintTuple(
-                            key=build_context_unique_constraint_key(
-                                filename=node.path,
-                                jsonpaths=node.jsonpaths[:-2],
-                                identifier=node.data,
-                                graphql_type=graphql_type,
-                            ),
-                            value=index,
-                        )
-    return None
-
-
-def validate_ref(node: Node) -> ValidationResult:
-    filename = node.path
-    ref = node.data
-    ref_data = node.bundle.data.get(ref)
-    if ref_data is None:
-        return build_error_validation_result(
-            filename=filename,
-            kind=ValidatedFileKind.REF,
-            reason="FILE_NOT_FOUND",
-            error=f"Reference to file {ref} in file {filename} not found",
         )
+        is not None
+    ]
 
-    if (
-        (ref_data_schema := ref_data.get("$schema"))
-        and node.schema
-        and (expected_schema := node.schema.get("$schemaRef"))
-    ):
-        if isinstance(expected_schema, str):
-            if expected_schema != ref_data_schema:
-                return build_error_validation_result(
-                    filename=filename,
-                    kind=ValidatedFileKind.REF,
-                    reason="INCORRECT_SCHEMA",
-                    error=f"incorrect schema: got `{ref_data_schema}`, expecting `{expected_schema}`",
-                )
-        else:
-            try:
-                validator = Draft6Validator(expected_schema)
-                validator.validate(ref_data)
-            except ValidationError as e:
-                return build_error_validation_result(
-                    filename=filename,
-                    kind=ValidatedFileKind.REF,
-                    reason="SCHEMA_REF_VALIDATION_ERROR",
-                    error=str(e),
-                    schema_url=ref_data_schema,
-                )
+    bundle_data = bundle.data
+    resources = bundle.resources
+    gql_lookup = bundle.graphql_lookup
+    type_by_schema = gql_lookup.type_by_schema
+    unique_field_owners = gql_lookup.unique_field_owners
 
-    return build_ok_validation_result(
-        filename=filename,
-        kind=ValidatedFileKind.REF,
-        schema_url=node.schema_path,
-        ref=ref,
+    ref_results: list[ValidationResult] = []
+    unique_constraint: defaultdict[UniqueConstraintKey, list[str]] = defaultdict(list)
+    context_unique_constraint: defaultdict[ContextUniqueConstraintKey, list[int]] = (
+        defaultdict(list)
     )
+
+    def _on_leaf(leaf: LeafView) -> None:
+        val = leaf.value
+        if type(val) is str and leaf.is_resource_ref() and val not in resources:
+            ref_results.append(
+                build_error_validation_result(
+                    filename=leaf.datafile_path,
+                    kind=ValidatedFileKind.REF,
+                    reason="RESOURCE_FILE_NOT_FOUND",
+                    error=f"Resource file {val} not found in file {leaf.datafile_path}",
+                    schema_url=leaf.schema_path,
+                )
+            )
+
+        if leaf.key == "$ref":
+            ref_res = _validate_ref_fast(
+                leaf.datafile_path,
+                val,
+                leaf.schema,
+                leaf.schema_path,
+                bundle_data,
+                cache,
+                only_errors=only_errors,
+            )
+            if ref_res is not None:
+                ref_results.append(ref_res)
+
+        if leaf.gql_type is not None and leaf.gql_field is not None:
+            gfn = leaf.gql_field["name"]
+            owner = unique_field_owners.get((leaf.gql_type.name, gfn))
+            if owner is not None:
+                unique_constraint[UniqueConstraintKey(owner, gfn, val)].append(
+                    leaf.datafile_path
+                )
+
+        if leaf.list_index >= 0 and leaf.key is not None:
+            if leaf.key == "$ref":
+                _record_context_unique_ref(
+                    leaf.datafile_path,
+                    val,
+                    ".".join(leaf.path_parts[:-1]),
+                    leaf.list_index,
+                    bundle_data,
+                    type_by_schema,
+                    context_unique_constraint,
+                )
+            elif leaf.key == "__identifier" and leaf.gql_type is not None:
+                ckey = ContextUniqueConstraintKey(
+                    filename=leaf.datafile_path,
+                    jsonpath=".".join(leaf.path_parts[:-1]),
+                    field_names=leaf.gql_type.context_unique_field_names_str,
+                    identifier=val,
+                )
+                context_unique_constraint[ckey].append(leaf.list_index)
+
+    walk_data(data_items, bundle.schemas, gql_lookup, _on_leaf)
+
+    return (
+        file_results,
+        ref_results,
+        dict(unique_constraint),
+        dict(context_unique_constraint),
+    )
+
+
+def validate_datafiles(
+    bundle: Bundle,
+    cache: _ValidatorCache,
+    *,
+    only_errors: bool = False,
+) -> Iterator[ValidationResult]:
+    file_results, ref_results, unique_constraint, context_unique_constraint = (
+        _validate_datafiles_chunk(
+            bundle, list(bundle.data.items()), cache, only_errors=only_errors
+        )
+    )
+    yield from file_results
+    yield from ref_results
+    yield from _iter_unique_errors(unique_constraint, context_unique_constraint)
 
 
 def validate_file(
     filename: str,
     data: dict[str, Any],
-    resolver: RefResolver,
-) -> ValidationResult:
+    cache: _ValidatorCache,
+    *,
+    only_errors: bool = False,
+) -> ValidationResult | None:
     logger.info("validating file: %s", filename)
     schema_url = data.get("$schema")
     if schema_url is None:
@@ -423,9 +550,8 @@ def validate_file(
         else schema_url
     )
 
-    try:
-        scope, schema = resolver.resolve(normalized_schema_url)
-    except RefResolutionError:
+    validator = cache.get_validator(normalized_schema_url)
+    if validator is None:
         return build_error_validation_result(
             filename=filename,
             kind=ValidatedFileKind.FILE,
@@ -435,10 +561,8 @@ def validate_file(
         )
 
     try:
-        with resolver.in_scope(scope):  # type: ignore[func-returns-value,attr-defined]
-            validator = Draft6Validator(schema, resolver=resolver)
-            validator.validate(data)
-    except ValidationError as e:
+        validator.validate(data)
+    except jsonschema_rs.ValidationError as e:
         return build_error_validation_result(
             filename=filename,
             kind=ValidatedFileKind.FILE,
@@ -447,6 +571,8 @@ def validate_file(
             schema_url=schema_url,
         )
 
+    if only_errors:
+        return None
     return build_ok_validation_result(
         filename=filename,
         kind=ValidatedFileKind.FILE,
@@ -456,18 +582,26 @@ def validate_file(
 
 def validate_resources(
     bundle: Bundle,
-    resolver: RefResolver,
+    cache: _ValidatorCache,
+    *,
+    only_errors: bool = False,
 ) -> Iterator[ValidationResult]:
     for resource_path, resource in bundle.resources.items():
-        yield validate_resource(resource_path, resource, resolver)
+        res = validate_resource(resource_path, resource, cache, only_errors=only_errors)
+        if res is not None:
+            yield res
 
 
 def validate_resource(
     resource_path: str,
     resource: Resource,
-    resolver: RefResolver,
-) -> ValidationResult:
+    cache: _ValidatorCache,
+    *,
+    only_errors: bool = False,
+) -> ValidationResult | None:
     if resource["$schema"] is None:
+        if only_errors:
+            return None
         return build_ok_validation_result(
             filename=resource_path,
             kind=ValidatedFileKind.FILE,
@@ -477,24 +611,31 @@ def validate_resource(
         data = load_yaml(resource["content"])
     except YAMLError:
         logger.warning("We can't validate resource with schema %s", resource_path)
+        if only_errors:
+            return None
         return build_ok_validation_result(
             filename=resource_path,
             kind=ValidatedFileKind.FILE,
         )
 
-    return validate_file(resource_path, data, resolver)
+    return validate_file(resource_path, data, cache, only_errors=only_errors)
 
 
 def validate_graphql(
     bundle: Bundle,
-    resolver: RefResolver,
+    cache: _ValidatorCache,
+    *,
+    only_errors: bool = False,
 ) -> Iterator[ValidationResult]:
     if isinstance(bundle.graphql, dict):
-        yield validate_file(
+        res = validate_file(
             filename=GRAPHQL_FILE_NAME,
             data=bundle.graphql,
-            resolver=resolver,
+            cache=cache,
+            only_errors=only_errors,
         )
+        if res is not None:
+            yield res
 
     is_unique_fields = (
         (graphql_type_name, graphql_field)
@@ -522,20 +663,125 @@ def validate_graphql(
             )
 
 
+_PARALLEL_VALIDATE_MIN_FILES = 1000
+_MAX_VALIDATE_WORKERS = 6
+
+# Shared read-only state inherited by forked workers via Copy-on-Write so we only
+# pass worker index pairs over IPC instead of pickling the full bundle.
+_FORK_BUNDLE: Bundle | None = None
+_FORK_DATA_ITEMS: list[tuple[str, dict[str, Any]]] = []
+_FORK_RES_ITEMS: list[tuple[str, Resource]] = []
+_FORK_CACHE: _ValidatorCache | None = None
+_FORK_ONLY_ERRORS: bool = False
+
+
+def _validate_worker_chunk(
+    args: tuple[int, int],
+) -> tuple[
+    list[ValidationResult],
+    list[ValidationResult],
+    dict[UniqueConstraintKey, list[str]],
+    dict[ContextUniqueConstraintKey, list[int]],
+    list[ValidationResult],
+]:
+    worker_idx, nworkers = args
+    bundle = _FORK_BUNDLE
+    cache = _FORK_CACHE
+    assert bundle is not None
+    assert cache is not None
+    d_size = (len(_FORK_DATA_ITEMS) + nworkers - 1) // nworkers
+    r_size = (len(_FORK_RES_ITEMS) + nworkers - 1) // nworkers
+    d_chunk = _FORK_DATA_ITEMS[worker_idx * d_size : (worker_idx + 1) * d_size]
+    r_chunk = _FORK_RES_ITEMS[worker_idx * r_size : (worker_idx + 1) * r_size]
+
+    f_res, ref_res, uniq, ctx_uniq = _validate_datafiles_chunk(
+        bundle, d_chunk, cache, only_errors=_FORK_ONLY_ERRORS
+    )
+    r_res = [
+        rr
+        for rp, res in r_chunk
+        if (rr := validate_resource(rp, res, cache, only_errors=_FORK_ONLY_ERRORS))
+        is not None
+    ]
+    return f_res, ref_res, uniq, ctx_uniq, r_res
+
+
+def _validate_datafiles_and_resources_parallel(
+    bundle: Bundle,
+    cache: _ValidatorCache,
+    nworkers: int,
+    *,
+    only_errors: bool,
+) -> Iterator[ValidationResult]:
+    global _FORK_BUNDLE, _FORK_CACHE, _FORK_DATA_ITEMS, _FORK_ONLY_ERRORS, _FORK_RES_ITEMS  # ruff: ignore[global-statement]
+    # Pre-initialize graphql_lookup before fork so workers inherit it via CoW.
+    _ = bundle.graphql_lookup
+
+    _FORK_BUNDLE = bundle
+    _FORK_DATA_ITEMS = list(bundle.data.items())
+    _FORK_RES_ITEMS = list(bundle.resources.items())
+    _FORK_CACHE = cache
+    _FORK_ONLY_ERRORS = only_errors
+    try:
+        with mp.get_context("fork").Pool(nworkers) as pool:
+            worker_outputs = pool.map(
+                _validate_worker_chunk, [(i, nworkers) for i in range(nworkers)]
+            )
+    finally:
+        _FORK_BUNDLE = None
+        _FORK_DATA_ITEMS = []
+        _FORK_RES_ITEMS = []
+        _FORK_CACHE = None
+
+    all_file_results: list[ValidationResult] = []
+    all_ref_results: list[ValidationResult] = []
+    all_res_results: list[ValidationResult] = []
+    merged_unique: defaultdict[UniqueConstraintKey, list[str]] = defaultdict(list)
+    merged_ctx_unique: defaultdict[ContextUniqueConstraintKey, list[int]] = defaultdict(
+        list
+    )
+
+    for f_res, ref_res, uniq, ctx_uniq, r_res in worker_outputs:
+        all_file_results.extend(f_res)
+        all_ref_results.extend(ref_res)
+        all_res_results.extend(r_res)
+        for uk, fns in uniq.items():
+            merged_unique[uk].extend(fns)
+        for ck, idxs in ctx_uniq.items():
+            merged_ctx_unique[ck].extend(idxs)
+
+    yield from all_file_results
+    yield from all_ref_results
+    yield from _iter_unique_errors(merged_unique, merged_ctx_unique)
+    yield from all_res_results
+
+
 def validate_bundle(
     bundle: Bundle,
+    *,
+    only_errors: bool = False,
 ) -> chain[ValidationResult]:
-    resolver = RefResolver(
-        base_uri="",
-        referrer={},
-        store=bundle.schemas,
-        handlers=get_handlers(bundle),
-    )
+    # Passing only_errors=True skips allocating OK ValidationResult dicts/strings
+    # for tens of thousands of valid files and refs when --only-errors is active.
+    cache = _ValidatorCache(bundle)
+    nworkers = min(get_available_cpus(), _MAX_VALIDATE_WORKERS)
+    if (
+        nworkers > 1
+        and len(bundle.data) >= _PARALLEL_VALIDATE_MIN_FILES
+        and "fork" in mp.get_all_start_methods()
+    ):
+        return chain(
+            validate_schemas(bundle, cache, only_errors=only_errors),
+            _validate_datafiles_and_resources_parallel(
+                bundle, cache, nworkers, only_errors=only_errors
+            ),
+            validate_graphql(bundle, cache, only_errors=only_errors),
+        )
     return chain(
-        validate_schemas(bundle, resolver),
-        validate_datafiles(bundle, resolver),
-        validate_resources(bundle, resolver),
-        validate_graphql(bundle, resolver),
+        validate_schemas(bundle, cache, only_errors=only_errors),
+        validate_datafiles(bundle, cache, only_errors=only_errors),
+        validate_resources(bundle, cache, only_errors=only_errors),
+        validate_graphql(bundle, cache, only_errors=only_errors),
     )
 
 
@@ -551,12 +797,12 @@ def main() -> None:
 
     with bundlefile.open(mode="rb") as f:
         bundle = load_bundle(f)
-    results = validate_bundle(bundle)
 
     if args.only_errors:
-        errors = [r for r in results if r["result"]["status"] == ValidationStatus.ERROR]
+        errors = list(validate_bundle(bundle, only_errors=True))
         json_dump(errors, sys.stdout, indent=2, sort_keys=True)
     else:
+        results = validate_bundle(bundle)
         errors = []
         all_results = []
         for r in results:
