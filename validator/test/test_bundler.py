@@ -5,7 +5,7 @@ from io import StringIO
 from typing import TYPE_CHECKING
 from unittest.mock import patch
 
-from validator.bundler import bundle_graphql, main
+from validator.bundler import bundle_datafiles, bundle_graphql, main
 from validator.test.conftest import TEST_GIT_COMMIT, TEST_GIT_COMMIT_TIMESTAMP
 
 if TYPE_CHECKING:
@@ -80,3 +80,12 @@ confs:
     content = bundle_graphql(graphql_schema_file)
 
     assert [conf["name"] for conf in content["confs"]] == ["Alpha", "Mike", "Zeta"]
+
+
+def test_hidden_directory_and_large_json_integer(tmp_path: Path) -> None:
+    hidden = tmp_path / ".config"
+    hidden.mkdir()
+    raw = '{"number":18446744073709551617}'
+    (hidden / "data.json").write_text(raw)
+    (hidden / ".ignored.json").write_text(raw)
+    assert bundle_datafiles(tmp_path, 1) == {"/.config/data.json": json.loads(raw)}
