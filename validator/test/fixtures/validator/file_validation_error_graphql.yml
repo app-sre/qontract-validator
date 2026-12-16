@@ -69,5 +69,5 @@ expected_results:
     status: ERROR
     schema_url: /app-interface/graphql-schemas-1.yml
     reason: VALIDATION_ERROR
-    error: "123 is not of type 'string'"
+    error: '123 is not of type "string"'
     summary: "ERROR: graphql-schemas/schema.yml (/app-interface/graphql-schemas-1.yml)"
