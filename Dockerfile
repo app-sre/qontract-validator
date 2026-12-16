@@ -1,7 +1,7 @@
 ##############
 # base stage #
 ##############
-FROM registry.access.redhat.com/ubi10/python-314-minimal:10.3-1796794849@sha256:191ede470bba2729d81c64e69527a07c47be8b0e94fa168dc8feb46bc3c5bc33 AS base
+FROM registry.access.redhat.com/ubi10/python-314-minimal:10.3-1797314093@sha256:2663163ad0282a82cb989c3ae2d296fb01fe748ff2d65b257d31a78037eedd7f AS base
 
 COPY LICENSE /licenses/LICENSE
 
