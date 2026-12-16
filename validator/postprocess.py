@@ -51,7 +51,7 @@ def postprocess_bundle(
     backrefs_by_resource_path = defaultdict(list)
     context_unique_nodes: dict[tuple[str, str], ContextUniqueNode] = {}
 
-    for node in traverse_data(bundle):
+    for node in traverse_data(bundle, relevant_only=True):
         if backref := build_backref(node):
             backrefs_by_resource_path[node.data].append(backref)
 

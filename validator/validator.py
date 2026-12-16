@@ -311,7 +311,7 @@ def validate_datafiles(
         defaultdict(list)
     )
 
-    for node in traverse_data(bundle):
+    for node in traverse_data(bundle, relevant_only=True):
         filename = node.path
         if (
             isinstance(node.data, str)

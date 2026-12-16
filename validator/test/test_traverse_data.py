@@ -2,10 +2,12 @@ from typing import TYPE_CHECKING, Any
 
 import pytest
 
+from validator.bundle import RESOURCE_REF
 from validator.jsonpath import (
     build_jsonpath,
     parse_jsonpath,
 )
+from validator.postprocess import postprocess_bundle
 from validator.traverse import Node, traverse_data
 
 if TYPE_CHECKING:
@@ -79,3 +81,44 @@ def test_traverse_data(
     nodes = traverse_data(bundle)
 
     assert sorted(nodes, key=node_key) == sorted(expected_nodes, key=node_key)
+
+
+@pytest.mark.parametrize("array", [False, True])
+def test_single_ref_selects_interface_branch(
+    bundle_factory: Callable[[dict[str, Any]], Bundle], *, array: bool
+) -> None:
+    ref = {"$ref": "/target"}
+    branch = {"properties": {"$ref": {"enum": ["/target"], "$ref": RESOURCE_REF}}}
+    choice = {"oneOf": [branch, {"properties": {"$ref": {"enum": ["/other"]}}}]}
+    bundle = bundle_factory({
+        "schemas": {
+            "/s": {"properties": {"link": {"items": choice} if array else choice}}
+        },
+        "graphql": [
+            {
+                "name": "Root",
+                "datafile": "/s",
+                "fields": [{"name": "link", "type": "Link"}],
+            },
+            {
+                "name": "Link",
+                "isInterface": True,
+                "interfaceResolve": {
+                    "strategy": "fieldMap",
+                    "field": "$ref",
+                    "fieldMap": {"/target": "Target"},
+                },
+            },
+            {"name": "Target", "interface": "Link"},
+        ],
+        "data": {"/file": {"$schema": "/s", "link": [ref] if array else ref}},
+        "resources": {"/target": {"backrefs": []}},
+    })
+    postprocess_bundle(bundle)
+    assert bundle.resources["/target"]["backrefs"] == [
+        {
+            "path": "/file",
+            "datafileSchema": "/s",
+            "jsonpath": "link.[0].$ref" if array else "link.$ref",
+        }
+    ]
