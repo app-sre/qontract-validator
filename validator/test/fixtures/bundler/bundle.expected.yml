@@ -12,7 +12,7 @@ schemas:
         type: string
         description: sha256sum of the datafile
       simple_field:
-        type: string
+        $ref: /common-1.json#/definitions/resourceref
 graphql:
   $schema: "/app-interface/graphql-schemas-1.yml"
   confs:
@@ -28,12 +28,22 @@ graphql:
 data:
   /file-1-schema-1.yml:
     $schema: /schema-1.yml
-    simple_field: bla
-    $file_sha256sum: "8bfd003256124c19c8c3357d31d51a9fd5b350e95b31c700a52854404b85b8ba"
+    simple_field: /resource-1.yml
+    $file_sha256sum: "3750c5cba65cab5db7ff3a069e995846f217c2c5d08de3b5f5c3eedf0d4eb595"
+  /file-2-schema-1.yml:
+    $schema: /schema-1.yml
+    simple_field: /resource-1.yml
+    $file_sha256sum: "3750c5cba65cab5db7ff3a069e995846f217c2c5d08de3b5f5c3eedf0d4eb595"
 resources:
   /resource-1.yml:
     $schema: null
-    backrefs: []
+    backrefs:
+    - path: /file-1-schema-1.yml
+      datafileSchema: /schema-1.yml
+      jsonpath: simple_field
+    - path: /file-2-schema-1.yml
+      datafileSchema: /schema-1.yml
+      jsonpath: simple_field
     content: "abc\n"
     path: "/resource-1.yml"
     sha256sum: "edeaaff3f1774ad2888673770c6d64097e391bc362d7d6fb34982ddf0efd18cb"

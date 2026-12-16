@@ -61,14 +61,7 @@ def json_dump(
     indent: int | None = None,
     sort_keys: bool = False,
 ) -> None:
-    separators = JSON_COMPACT_SEPARATORS if compact else None
-    json.dump(
-        data,
-        out,
-        indent=indent,
-        separators=separators,
-        sort_keys=sort_keys,
-    )
+    out.write(json_dumps(data, compact=compact, indent=indent, sort_keys=sort_keys))
     out.write("\n")
 
 

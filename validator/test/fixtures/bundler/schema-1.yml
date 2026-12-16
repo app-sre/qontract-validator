@@ -7,4 +7,4 @@ properties:
     enum:
     - "/schema-1.yml"
   simple_field:
-    type: string
+    $ref: /common-1.json#/definitions/resourceref

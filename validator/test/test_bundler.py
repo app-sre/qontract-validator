@@ -1,4 +1,5 @@
 import json
+import operator
 from dataclasses import asdict
 from io import StringIO
 from typing import TYPE_CHECKING
@@ -30,7 +31,7 @@ def test_bundler_main(
     data_dir = tmp_path / "data"
     data_dir.mkdir()
     (data_dir / "file-1-schema-1.yml").write_text(file_1_schema_1)
-
+    (data_dir / "file-2-schema-1.yml").write_text(file_1_schema_1)
     resource_1 = file_factory("bundler", "resource-1.yml")
     resource_dir = tmp_path / "resources"
     resource_dir.mkdir()
@@ -60,8 +61,10 @@ def test_bundler_main(
     ):
         main()
 
-    output = captured_output.getvalue()
-    assert json.loads(output) == asdict(expected_bundle)
+    output = json.loads(captured_output.getvalue())
+    for resource in output["resources"].values():
+        resource["backrefs"].sort(key=operator.itemgetter("path"))
+    assert output == asdict(expected_bundle)
 
 
 def test_bundle_graphql_sorts_confs_by_name(tmp_path: Path) -> None:

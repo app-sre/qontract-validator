@@ -2,7 +2,8 @@ from typing import TYPE_CHECKING
 
 import pytest
 
-from validator.postprocess import postprocess_bundle
+from validator.postprocess import ContextUniqueNode, postprocess_bundle
+from validator.utils import get_checksum
 
 if TYPE_CHECKING:
     from collections.abc import Callable
@@ -78,3 +79,8 @@ def test_unique(
     postprocess_bundle(bundle)
 
     assert bundle == expected_bundle
+
+
+def test_non_ascii_identifier() -> None:
+    node = ContextUniqueNode({}, None, {"name": "café"}, {"name"}, "/a", "items.[0]")
+    assert node.identifier == get_checksum(rb'{"name":"caf\u00e9"}')

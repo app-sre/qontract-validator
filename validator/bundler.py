@@ -3,7 +3,7 @@ import logging
 import re
 import sys
 from concurrent.futures import ThreadPoolExecutor
-from dataclasses import asdict, dataclass
+from dataclasses import dataclass
 from pathlib import Path
 
 from validator.bundle import Bundle, Resource
@@ -202,8 +202,17 @@ def main() -> None:
         git_commit=args.git_commit,
         git_commit_timestamp=args.git_commit_timestamp,
     )
+    # Build the top-level dict directly instead of dataclasses.asdict(bundle),
+    # which deep-copies every nested dict and list in the bundle.
     json_dump(
-        asdict(bundle),
+        {
+            "graphql": bundle.graphql,
+            "data": bundle.data,
+            "schemas": bundle.schemas,
+            "resources": bundle.resources,
+            "git_commit": bundle.git_commit,
+            "git_commit_timestamp": bundle.git_commit_timestamp,
+        },
         sys.stdout,
         compact=True,
         sort_keys=True,
