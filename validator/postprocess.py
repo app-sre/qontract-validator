@@ -185,7 +185,7 @@ def _build_crossref_unique_field_node(node: Node) -> ContextUniqueNode | None:
         and (graphql_type := node.bundle.graphql_lookup.get_by_schema(schema_path))
         and (schema := node.bundle.schemas.get(schema_path))
     ):
-        props = graphql_type.context_unique_field_names()
+        props = set(graphql_type.context_unique_fields)
         if props:
             return ContextUniqueNode(
                 schema=schema,

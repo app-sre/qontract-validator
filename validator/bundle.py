@@ -99,9 +99,6 @@ class GraphqlType:
             if self.is_context_unique_field(field)
         )
 
-    def context_unique_field_names(self) -> set[str]:
-        return set(self.context_unique_fields)
-
 
 class GraphqlLookup:
     def __init__(self, confs: list[dict[str, Any]]) -> None:
@@ -119,12 +116,12 @@ class GraphqlLookup:
         )
 
     @cached_property
-    def unique_field_names(self) -> set[str]:
-        return {
+    def unique_field_names(self) -> frozenset[str]:
+        return frozenset(
             name
             for gt in self.graphql_types.values()
             for name in gt.context_unique_fields
-        }
+        )
 
     @staticmethod
     def _build_graphql_type(conf: Mapping[str, Any]) -> GraphqlType:

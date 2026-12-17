@@ -395,8 +395,7 @@ def build_context_unique_constraint_key(
     identifier: str,
     graphql_type: GraphqlType,
 ) -> ContextUniqueConstraintKey:
-    context_unique_field_names = graphql_type.context_unique_field_names()
-    field_names = ", ".join(sorted(context_unique_field_names))
+    field_names = ", ".join(sorted(graphql_type.context_unique_fields))
     return ContextUniqueConstraintKey(
         filename=filename,
         jsonpath=build_jsonpath(jsonpaths),
