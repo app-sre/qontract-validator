@@ -1,4 +1,5 @@
 from dataclasses import dataclass
+from functools import cached_property
 from typing import TYPE_CHECKING, Any, NamedTuple, Self
 
 from validator.bundle import RESOURCE_REF, Bundle, GraphqlField, GraphqlType
@@ -22,13 +23,13 @@ class Node:
     schema_path: str | None
     parent: Self | None
 
-    @property
+    @cached_property
     def graphql_type(self) -> GraphqlType | None:
         if self.graphql_type_name:
             return self.bundle.graphql_lookup.get_by_type_name(self.graphql_type_name)
         return None
 
-    @property
+    @cached_property
     def graphql_field(self) -> GraphqlField | None:
         if self.graphql_field_name is None:
             return None
@@ -60,7 +61,7 @@ class SchemaInfo(NamedTuple):
     schema_one_of_root: Any
 
 
-def traverse_data(bundle: Bundle) -> Iterator[Node]:
+def traverse_data(bundle: Bundle, *, relevant_only: bool = False) -> Iterator[Node]:
     """
     Traverse the data files in the bundle and yield nodes representing each data item.
 
@@ -68,6 +69,7 @@ def traverse_data(bundle: Bundle) -> Iterator[Node]:
 
     Args:
         bundle (Bundle): The bundle containing data files and schemas.
+        relevant_only: Skip scalar fields unrelated to references or uniqueness.
     Yields:
         Node: A node representing a data item, including its data, schema, GraphQL type
     """
@@ -91,7 +93,7 @@ def traverse_data(bundle: Bundle) -> Iterator[Node]:
             schema_path=schema_info.schema_path,
             parent=None,
         )
-        yield from _traverse_node(node)
+        yield from _traverse_node(node, relevant_only=relevant_only)
 
 
 def _get_init_schema_info_and_graphql_type_name(
@@ -123,15 +125,28 @@ def _get_init_schema_info_and_graphql_type_name(
     return schema_info, graphql_type.name
 
 
-def _traverse_node(node: Node) -> Iterator[Node]:
+def _needs_visit(node: Node, key: str, value: Any) -> bool:  # ruff: ignore[any-type]
+    # Always descend into containers. A scalar can matter through its field
+    # name (including interface fields) or a schema pointing to a resource.
+    if isinstance(value, (dict, list)) or key in {"$ref", "__identifier"}:
+        return True
+    if key in node.bundle.graphql_lookup.unique_field_names:
+        return True
+    schema = _next_dict_schema(node, key)
+    return isinstance(schema, dict) and ("$ref" in schema or "oneOf" in schema)
+
+
+def _traverse_node(node: Node, *, relevant_only: bool) -> Iterator[Node]:
     if isinstance(node.data, dict):
         for key, value in node.data.items():
+            if relevant_only and not _needs_visit(node, key, value):
+                continue
             if new_node := _next_dict_node(node, key, value):
-                yield from _traverse_node(new_node)
+                yield from _traverse_node(new_node, relevant_only=relevant_only)
     elif isinstance(node.data, list):
         for index, value in enumerate(node.data):
             new_node = _next_list_node(node, index, value)
-            yield from _traverse_node(new_node)
+            yield from _traverse_node(new_node, relevant_only=relevant_only)
     else:
         yield node
 

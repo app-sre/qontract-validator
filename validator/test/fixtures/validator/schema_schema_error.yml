@@ -57,7 +57,7 @@ expected_results:
   result:
     status: ERROR
     reason: SCHEMA_ERROR
-    error: "123 is not of type 'string'"
+    error: '123 is not of type "string"'
     schema_url: /metaschema-1.json
     summary: "ERROR: /schema-1.yml (/metaschema-1.json)"
 - kind: FILE

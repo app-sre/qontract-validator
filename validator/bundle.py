@@ -91,12 +91,13 @@ class GraphqlType:
             False,
         )
 
-    def context_unique_field_names(self) -> set[str]:
-        return {
+    @cached_property
+    def context_unique_fields(self) -> frozenset[str]:
+        return frozenset(
             field_name
             for field_name, field in self.fields.items()
             if self.is_context_unique_field(field)
-        }
+        )
 
 
 class GraphqlLookup:
@@ -112,6 +113,14 @@ class GraphqlLookup:
         self.top_level_graphql_type_names = self._build_top_level_graphql_type_names(
             graphql_types=self.graphql_types.values(),
             graphql_type_names_with_schema=self.type_name_by_schema.values(),
+        )
+
+    @cached_property
+    def unique_field_names(self) -> frozenset[str]:
+        return frozenset(
+            name
+            for gt in self.graphql_types.values()
+            for name in gt.context_unique_fields
         )
 
     @staticmethod

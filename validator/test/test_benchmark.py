@@ -34,7 +34,7 @@ def test_synthetic_benchmark_runs_cleanly(tmp_path: Path) -> None:
         data_dir=d_dir,
         resource_dir=r_dir,
         runs=1,
-        thread_pool_size=2,
+        max_workers=2,
     )
     assert report.num_datafiles == 30  # ruff: ignore[magic-value-comparison]
     assert report.num_resources == 5  # ruff: ignore[magic-value-comparison]

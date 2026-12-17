@@ -63,7 +63,7 @@ expected_results:
     status: ERROR
     schema_url: /schema-1.yml
     reason: VALIDATION_ERROR
-    error: "123 is not of type 'string'"
+    error: '123 is not of type "string"'
     summary: "ERROR: file-1-schema-1.yml (/schema-1.yml)"
 - kind: FILE
   filename: graphql-schemas/schema.yml

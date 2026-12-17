@@ -189,3 +189,26 @@ def test_validator_main_errors(
     )
     sorted_actual_results = sorted(json.loads(output), key=validation_result_key)
     assert sorted_actual_results == sorted_expected_results
+
+
+def test_schema_preparation_preserves_property_names_and_literals(
+    bundle_factory: Callable[[dict[str, Any]], Bundle],
+) -> None:
+    schema = {
+        "$schema": "http://json-schema.org/draft-06/schema#",
+        "properties": {"description": False, "config": {"const": {"pattern": "abc$"}}},
+    }
+    bundle = bundle_factory({
+        "schemas": {"/s": schema},
+        "graphql": [],
+        "resources": {},
+        "data": {
+            "/valid": {"$schema": "/s", "config": {"pattern": "abc$"}},
+            "/invalid": {"$schema": "/s", "description": "forbidden"},
+        },
+    })
+    assert [
+        r["filename"]
+        for r in validate_bundle(bundle)
+        if r["result"]["status"] == "ERROR"
+    ] == ["/invalid"]
