@@ -19,7 +19,7 @@ from pathlib import Path
 from typing import Any
 
 from validator.bundle import load_bundle
-from validator.bundler import build_bundle
+from validator.bundler import DEFAULT_MAX_WORKERS, build_bundle
 from validator.utils import json_dump
 from validator.validator import ValidationStatus, validate_bundle
 
@@ -296,7 +296,7 @@ def profile_bundler_and_validator(
     pr_bundle = cProfile.Profile()
     pr_bundle.enable()
     bundle = build_bundle(
-        thread_pool_size=1,
+        max_workers=1,
         schema_dir=schema_dir,
         graphql_schema_file=graphql_schema_file,
         data_dir=data_dir,
@@ -347,7 +347,7 @@ def run_benchmark(
     data_dir: Path,
     resource_dir: Path,
     runs: int = 3,
-    thread_pool_size: int = 10,
+    max_workers: int | None = DEFAULT_MAX_WORKERS,
 ) -> BenchmarkReport:
     """Benchmark bundler, validator, and in-memory bundle+validate over N runs."""
     bundler_times: list[float] = []
@@ -364,7 +364,7 @@ def run_benchmark(
         for _ in range(runs):
             t0 = time.perf_counter()
             bundle = build_bundle(
-                thread_pool_size=thread_pool_size,
+                max_workers=max_workers,
                 schema_dir=schema_dir,
                 graphql_schema_file=graphql_schema_file,
                 data_dir=data_dir,
@@ -410,7 +410,7 @@ def run_benchmark(
 
             t4 = time.perf_counter()
             bundle2 = build_bundle(
-                thread_pool_size=thread_pool_size,
+                max_workers=max_workers,
                 schema_dir=schema_dir,
                 graphql_schema_file=graphql_schema_file,
                 data_dir=data_dir,
@@ -473,7 +473,11 @@ def main(argv: list[str] | None = None) -> None:
     )
     parser.add_argument("--runs", type=int, default=3, help="Number of timed runs")
     parser.add_argument(
-        "--thread-pool-size", type=int, default=10, help="Worker pool size"
+        "--max-workers",
+        "--thread-pool-size",
+        type=int,
+        default=DEFAULT_MAX_WORKERS,
+        help="Maximum workers (default: %(default)s).",
     )
     parser.add_argument(
         "--datafiles", type=int, default=2000, help="Synthetic datafile count"
@@ -517,7 +521,7 @@ def main(argv: list[str] | None = None) -> None:
             data_dir=args.data_dir,
             resource_dir=args.resource_dir,
             runs=args.runs,
-            thread_pool_size=args.thread_pool_size,
+            max_workers=args.max_workers,
         )
     else:
         with tempfile.TemporaryDirectory(prefix="qv-synth-") as tmp:
@@ -532,7 +536,7 @@ def main(argv: list[str] | None = None) -> None:
                 data_dir=d_dir,
                 resource_dir=r_dir,
                 runs=args.runs,
-                thread_pool_size=args.thread_pool_size,
+                max_workers=args.max_workers,
             )
 
     if args.json:

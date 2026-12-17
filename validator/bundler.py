@@ -3,6 +3,7 @@ import logging
 import multiprocessing as mp
 import re
 import sys
+from concurrent.futures import ProcessPoolExecutor, ThreadPoolExecutor
 from dataclasses import dataclass
 from pathlib import Path
 from typing import TYPE_CHECKING
@@ -12,7 +13,6 @@ from validator.postprocess import postprocess_bundle
 from validator.utils import (
     SUPPORTED_EXTENSIONS,
     FileType,
-    get_available_cpus,
     get_checksum,
     get_file_type,
     json_dump,
@@ -20,7 +20,7 @@ from validator.utils import (
 )
 
 if TYPE_CHECKING:
-    from collections.abc import Callable, Iterable
+    from collections.abc import Callable, Iterator
 
 logging.basicConfig(format="%(levelname)s: %(message)s", level=logging.WARNING)
 logger = logging.getLogger(__name__)
@@ -33,7 +33,7 @@ SCHEMA_RE = re.compile(r"^\$schema: (?P<schema>.+\.ya?ml)$", re.MULTILINE)
 CHECKSUM_SCHEMA_FIELD = "$file_sha256sum"
 
 
-_MAX_WORKERS = 4
+DEFAULT_MAX_WORKERS = 4
 _PARALLEL_MIN_FILES = 1000
 _BATCH_SIZE = 64
 
@@ -57,29 +57,32 @@ def build_content(
 
 
 def _map_specs[T](
-    fn: Callable[[Spec], T], specs: list[Spec], limit: int
-) -> Iterable[T]:
-    workers = min(limit, get_available_cpus(), _MAX_WORKERS)
-    if (
-        workers <= 1
-        or len(specs) < _PARALLEL_MIN_FILES
-        or "fork" not in mp.get_all_start_methods()
-    ):
-        return map(fn, specs)
-    with mp.get_context("fork").Pool(workers) as pool:
-        return pool.map(fn, specs, chunksize=_BATCH_SIZE)
+    fn: Callable[[Spec], T], specs: list[Spec], max_workers: int | None
+) -> Iterator[T]:
+    if max_workers == 1 or len(specs) < _PARALLEL_MIN_FILES:
+        yield from map(fn, specs)
+        return
+    pool: ProcessPoolExecutor | ThreadPoolExecutor
+    if "fork" in mp.get_all_start_methods():
+        pool = ProcessPoolExecutor(
+            max_workers=max_workers, mp_context=mp.get_context("fork")
+        )
+    else:
+        pool = ThreadPoolExecutor(max_workers=max_workers)
+    with pool:
+        yield from pool.map(fn, specs, chunksize=_BATCH_SIZE)
 
 
 def bundle_datafiles(
     data_dir: Path,
-    thread_pool_size: int,
+    max_workers: int | None,
     checksum_field_name: str | None = None,
 ) -> dict[str, dict]:
     specs = init_specs(data_dir, checksum_field_name)
     return {
         path: build_content(content, checksum_field_name, checksum)
         for path, content, checksum in _map_specs(
-            bundle_datafile_spec, specs, thread_pool_size
+            bundle_datafile_spec, specs, max_workers
         )
         if path is not None and content is not None
     }
@@ -97,10 +100,10 @@ def bundle_datafile_spec(spec: Spec) -> tuple[str | None, dict | None, str | Non
 
 def bundle_resources(
     resource_dir: Path,
-    thread_pool_size: int,
+    max_workers: int | None,
 ) -> dict[str, Resource]:
     specs = init_specs(resource_dir)
-    return dict(_map_specs(bundle_resource_spec, specs, thread_pool_size))
+    return dict(_map_specs(bundle_resource_spec, specs, max_workers))
 
 
 def get_schema_from_resource(
@@ -160,7 +163,7 @@ def bundle_graphql(graphql_schema_file: Path) -> dict:
 
 
 def build_bundle(
-    thread_pool_size: int,
+    max_workers: int | None,
     schema_dir: Path,
     graphql_schema_file: Path,
     data_dir: Path,
@@ -173,17 +176,17 @@ def build_bundle(
         git_commit_timestamp=git_commit_timestamp,
         schemas=bundle_datafiles(
             data_dir=schema_dir,
-            thread_pool_size=thread_pool_size,
+            max_workers=max_workers,
         ),
         graphql=bundle_graphql(graphql_schema_file),
         data=bundle_datafiles(
             data_dir=data_dir,
-            thread_pool_size=thread_pool_size,
+            max_workers=max_workers,
             checksum_field_name=CHECKSUM_SCHEMA_FIELD,
         ),
         resources=bundle_resources(
             resource_dir=resource_dir,
-            thread_pool_size=thread_pool_size,
+            max_workers=max_workers,
         ),
     )
     postprocess_bundle(bundle, checksum_field_name=CHECKSUM_SCHEMA_FIELD)
@@ -195,10 +198,11 @@ def main() -> None:
         description="Bundle datafiles, schemas, graphql schema and resources"
     )
     parser.add_argument(
+        "--max-workers",
         "--thread-pool-size",
         type=int,
-        default=10,
-        help="Maximum workers, capped at four and the available CPUs.",
+        default=DEFAULT_MAX_WORKERS,
+        help="Maximum workers (default: %(default)s).",
     )
     parser.add_argument("schema_dir", help="Schema directory path")
     parser.add_argument("graphql_schema_file", help="GraphQL schema file path")
@@ -218,7 +222,7 @@ def main() -> None:
             parser.error(f"Path does not exist: {path}")
 
     bundle = build_bundle(
-        thread_pool_size=args.thread_pool_size,
+        max_workers=args.max_workers,
         schema_dir=schema_dir,
         graphql_schema_file=graphql_schema_file,
         data_dir=data_dir,
