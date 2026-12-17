@@ -33,7 +33,6 @@ SCHEMA_RE = re.compile(r"^\$schema: (?P<schema>.+\.ya?ml)$", re.MULTILINE)
 CHECKSUM_SCHEMA_FIELD = "$file_sha256sum"
 
 
-DEFAULT_MAX_WORKERS = 4
 _PARALLEL_MIN_FILES = 1000
 _BATCH_SIZE = 64
 
@@ -201,8 +200,7 @@ def main() -> None:
         "--max-workers",
         "--thread-pool-size",
         type=int,
-        default=DEFAULT_MAX_WORKERS,
-        help="Maximum workers (default: %(default)s).",
+        help="Maximum workers. Uses the executor default if omitted.",
     )
     parser.add_argument("schema_dir", help="Schema directory path")
     parser.add_argument("graphql_schema_file", help="GraphQL schema file path")

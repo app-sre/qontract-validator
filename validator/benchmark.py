@@ -19,7 +19,7 @@ from pathlib import Path
 from typing import Any
 
 from validator.bundle import load_bundle
-from validator.bundler import DEFAULT_MAX_WORKERS, build_bundle
+from validator.bundler import build_bundle
 from validator.utils import json_dump
 from validator.validator import ValidationStatus, validate_bundle
 
@@ -347,7 +347,7 @@ def run_benchmark(
     data_dir: Path,
     resource_dir: Path,
     runs: int = 3,
-    max_workers: int | None = DEFAULT_MAX_WORKERS,
+    max_workers: int | None = None,
 ) -> BenchmarkReport:
     """Benchmark bundler, validator, and in-memory bundle+validate over N runs."""
     bundler_times: list[float] = []
@@ -476,8 +476,7 @@ def main(argv: list[str] | None = None) -> None:
         "--max-workers",
         "--thread-pool-size",
         type=int,
-        default=DEFAULT_MAX_WORKERS,
-        help="Maximum workers (default: %(default)s).",
+        help="Maximum workers. Uses the executor default if omitted.",
     )
     parser.add_argument(
         "--datafiles", type=int, default=2000, help="Synthetic datafile count"
