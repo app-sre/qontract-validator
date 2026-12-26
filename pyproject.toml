@@ -8,8 +8,8 @@ authors = [
 license = { text = "Apache 2.0" }
 requires-python = "~= 3.14.0"
 dependencies = [
-    "PyYAML==6.0.4",
-    "jsonschema-rs==0.65.0",
+    "PyYAML==6.0.5",
+    "jsonschema-rs==0.67.0",
 ]
 
 [project.urls]
@@ -19,11 +19,11 @@ documentation = "https://github.com/app-sre/qontract-validator"
 
 [dependency-groups]
 dev = [
-    "mypy==2.4.1",
+    "mypy==2.5.0",
     "pytest-cov==7.1.0",
     "pytest==9.2.0",
-    "ruff==0.17.6",
-    "types-PyYAML==6.0.12.20261122",
+    "ruff==0.17.8",
+    "types-PyYAML==6.0.12.20261220",
 ]
 
 [project.scripts]
